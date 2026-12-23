@@ -140,6 +140,9 @@ wallpapers itself, so the preview can only show them if you have them in an asse
 - **Images**: factory wallpapers and your own images. Add an image with **+ Add image** or by
   dropping a file on the window, choose the part to show, and upload it. The panel has 32
   slots (0 to 31). **Slot tools** upload to or erase a given slot.
+- **Your Animations**: with the custom firmware, your own animation or picture full screen or behind the
+  hardware monitor, at the start and on standby. The tab converts a video, plays it in the preview at its
+  real speed, uploads it and says what the panel makes of it.
 - **Assets**: extract an asset pack from your firmware file, select a pack and see what it
   provides.
 
@@ -232,13 +235,39 @@ continues after an error and checks the checksum:
 ```
 The copy belongs to ASUS: keep it to yourself. The command refuses to write into a git repository.
 
-### 8. Adjust Backlight Brightness
+### 8. Your Own Animations
+Needs the custom firmware built with `ANIM=1`, which only exists for the X870E Extreme. ASUS's firmware
+stores such files but never shows them, so the commands stop with a message there, and also on a Glacial.
+```bash
+# Convert a video with ffmpeg; frame rate and quality are chosen so that the file fits. No panel needed
+./target/release/x870e-lcd animation prepare video.mp4 waves.avi --length 10
+# A picture for the background of the hardware monitor
+./target/release/x870e-lcd animation prepare photo.png photo.jpg
+# Would the panel take this file?
+./target/release/x870e-lcd animation check waves.avi
+
+# Store it (about 20 to 30 s per MB) and show it
+./target/release/x870e-lcd animation upload waves.avi --slot 0
+./target/release/x870e-lcd animation show --slot 0
+# Behind the hardware monitor, and back to the built-in video
+./target/release/x870e-lcd animation background --slot 0 --layout triple --theme 2
+./target/release/x870e-lcd animation background --off
+# At the start and on standby
+./target/release/x870e-lcd animation startup --running 0 --standby off
+./target/release/x870e-lcd animation state
+```
+A choice lasts until the panel's next start. `--save` also writes it to the panel's flash, but only after the
+panel has loaded and accepted the files. The panel keeps all choices in one record, so saving one saves the
+others too, and so does `brightness`. Copies of uploaded animations are kept in `~/.config/x870e-lcd/animations`
+for the preview. All of this has been tested with a model of the firmware, not yet on a panel.
+
+### 9. Adjust Backlight Brightness
 ```bash
 ./target/release/x870e-lcd brightness 100
 ./target/release/x870e-lcd brightness 50 --standby-wallpaper true
 ```
 
-### 9. Run Telemetry Daemon with Temperature Warning Alerts
+### 10. Run Telemetry Daemon with Temperature Warning Alerts
 ```bash
 # Stream Triple Info with visual alert if CPU/GPU reaches or exceeds 80°C
 ./target/release/x870e-lcd monitor --layout triple --theme 2 --temp-warning 80 --interval 0.8

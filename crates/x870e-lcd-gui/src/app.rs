@@ -566,6 +566,15 @@ impl App {
                         self.own.reload_names();
                         self.catalog = SlotCatalog::load();
                     }
+                    match shown {
+                        Some((_, Place::Behind(..))) => self.own.on_panel = Some(self.own.number),
+                        Some((_, Place::FullScreen)) => {}
+                        None => {
+                            if let Some(Ok(info)) = &self.own.info {
+                                self.own.on_panel = self.own.on_panel.filter(|_| info.state.choice.background.is_some());
+                            }
+                        }
+                    }
                     self.on_panel = match shown {
                         Some((_, Place::FullScreen)) => Some(View::Own(self.own.number)),
                         Some((_, Place::Behind(layout, theme))) => Some(View::Monitor(layout, theme)),
@@ -747,7 +756,10 @@ impl App {
 
     fn preview_text(&self, ui: &mut egui::Ui) {
         ui.label(RichText::new(self.view.name()).strong());
-        if self.on_panel == Some(self.view) {
+        let other_background = matches!(self.view, View::Monitor(..)) && self.own.background_differs();
+        if self.on_panel == Some(self.view) && other_background {
+            style::note(ui, "On the panel, but with another background: see Your Animations", style::AMBER);
+        } else if self.on_panel == Some(self.view) {
             let text = if self.live { "On the panel, updated live" } else { "On the panel" };
             style::note(ui, text, style::GREEN);
         } else {

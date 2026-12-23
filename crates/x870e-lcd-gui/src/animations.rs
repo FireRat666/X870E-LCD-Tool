@@ -100,6 +100,8 @@ pub struct OwnState {
     /// Ends the conversion or the job that is running
     pub cancel: Arc<AtomicBool>,
 
+    /// Number of the file that the panel has behind its monitor, as far as this window knows
+    pub on_panel: Option<u32>,
     asked: bool,
     pub info: Option<Result<AnimationInfo, String>>,
     slot: Slot,
@@ -125,6 +127,7 @@ impl OwnState {
             length: 0.0,
             converting: false,
             cancel: Arc::default(),
+            on_panel: None,
             asked: false,
             info: None,
             slot: Slot::avi(0),
@@ -159,6 +162,11 @@ impl OwnState {
 
     pub fn reload_names(&mut self) {
         self.names = AnimationCatalog::load();
+    }
+
+    /// Whether the preview has another background than the panel's monitor
+    pub fn background_differs(&self) -> bool {
+        self.background().map(|_| self.number) != self.on_panel
     }
 
     /// The file for the preview behind the monitor
