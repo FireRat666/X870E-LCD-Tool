@@ -395,3 +395,63 @@ fn panel_that_ignores_the_request_is_not_flashed() {
     assert!(text(enter_update_mode(&bus)).contains("--catch"));
     assert_eq!(bus.commands(), [0x10]);
 }
+
+#[test]
+fn catch_stops_at_once_in_update_mode() {
+    let bus = MockBus::update();
+    catch_update_mode(&bus).unwrap();
+    assert!(bus.sent().is_empty());
+    assert!(bus.0.borrow().now < Duration::from_secs(1));
+}
+
+#[test]
+fn catch_is_fast_after_the_panel_appears() {
+    // The panel lives for 80 ms, and its access rights come after 30 ms
+    let bus = MockBus::default().with(|w| {
+        w.normal = vec![(60_000, 60_080)];
+        w.open_delay = Duration::from_millis(30);
+    });
+    catch_update_mode(&bus).unwrap();
+    let world = bus.0.borrow();
+    // The first request took effect 40 ms after it was sent
+    let sent_at = world.update_from.unwrap() - Duration::from_millis(40);
+    assert!(sent_at <= Duration::from_millis(60_036), "{sent_at:?}");
+}
+
+#[test]
+fn catch_repeats_until_the_panel_listens() {
+    // Six short lives, each with room for a few requests; the first ten are lost
+    let bus = MockBus::default().with(|w| {
+        w.normal = (1..=6).map(|i| (i * 3000, i * 3000 + 80)).collect();
+        w.ignore_requests = 10;
+    });
+    catch_update_mode(&bus).unwrap();
+    let commands = bus.commands();
+    assert!(commands.len() >= 11 && commands.iter().all(|&c| c == 0x10));
+    assert!(bus.0.borrow().update_from.unwrap() > Duration::from_secs(6));
+}
+
+#[test]
+fn catch_gives_up_after_some_minutes() {
+    // Never there, and there but deaf
+    for bus in [
+        MockBus::default(),
+        MockBus::normal().with(|w| w.ignore_requests = usize::MAX),
+    ] {
+        assert!(text(catch_update_mode(&bus)).contains("Nothing was erased"));
+        let now = bus.0.borrow().now;
+        assert!(now >= CATCH_TIME && now < CATCH_TIME + Duration::from_secs(2));
+        assert!(bus.commands().iter().all(|&c| c == 0x10));
+    }
+}
+
+#[test]
+fn catch_never_talks_to_a_glacial_or_to_unclear_panels() {
+    let bus = MockBus::normal().with(|w| w.others = vec![GLACIAL_PRODUCT_ID]);
+    assert!(text(catch_update_mode(&bus)).contains("GLACIAL"));
+    assert!(bus.sent().is_empty());
+
+    let bus = MockBus::normal().with(|w| w.others = vec![EXTREME_PRODUCT_ID]);
+    assert!(catch_update_mode(&bus).is_err());
+    assert!(bus.sent().is_empty());
+}

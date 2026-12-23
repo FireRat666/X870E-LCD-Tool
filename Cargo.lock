@@ -4237,6 +4237,7 @@ dependencies = [
  "clap",
  "hidapi",
  "rusb",
+ "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",
  "x870e-lcd-patcher",

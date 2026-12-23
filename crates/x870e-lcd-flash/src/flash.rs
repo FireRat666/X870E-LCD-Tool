@@ -25,6 +25,13 @@ const BULK_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lets the kernel finish with the new device.
 const SETTLE: Duration = Duration::from_millis(300);
 
+/// How long `--catch` waits.
+const CATCH_TIME: Duration = Duration::from_secs(5 * 60);
+/// Pause between two looks at the bus while the panel is away.
+const CATCH_POLL: Duration = Duration::from_millis(2);
+/// Time after which the request for Update Mode is repeated.
+const CATCH_REPEAT: Duration = Duration::from_millis(20);
+
 const AFTER_ERASE: &str = "\
 FLASHING FAILED after the erase command. The firmware of the panel is incomplete now.
   - The panel was NOT restarted. It should still be in Update Mode, where it can be repaired.
@@ -179,6 +186,87 @@ pub fn enter_update_mode(bus: &dyn Bus) -> Result<()> {
     bail!(
         "The panel did not change to Update Mode (0b05:1c82) within 10 s. Nothing was erased. \
          If it restarts again and again, use --catch"
+    )
+}
+
+/// Waits for a panel that restarts again and again and asks it for Update Mode as soon as it
+/// can be reached. The request is repeated until the panel is in Update Mode, because one
+/// that comes too early or too late in the short life of the firmware is lost.
+pub fn catch_update_mode(bus: &dyn Bus) -> Result<()> {
+    println!("Waiting up to {} minutes for the panel. It can be switched off and on now.", CATCH_TIME.as_secs() / 60);
+    let start = bus.now();
+    let mut link: Option<Box<dyn Link>> = None;
+    let mut visible = false;
+    let mut seen = 0;
+    let mut requests = 0;
+    let mut last_problem = None;
+    while bus.now() - start < CATCH_TIME {
+        let panel = match find_panel(bus) {
+            Ok(panel) => panel,
+            Err(e) if e.is::<GlacialFound>() => return Err(e),
+            // The list can fail while a device disappears
+            Err(e) => {
+                last_problem = Some(e);
+                bus.sleep(CATCH_POLL);
+                continue;
+            }
+        };
+        if panel == Panel::Update {
+            bus.sleep(SETTLE);
+            if matches!(find_panel(bus), Ok(Panel::Update)) {
+                println!("      panel is in Update Mode (0x{UPDATE_PRODUCT_ID:04x}) after {requests} request(s)");
+                return Ok(());
+            }
+            continue;
+        }
+        if panel != Panel::Normal {
+            link = None;
+            visible = false;
+            bus.sleep(CATCH_POLL);
+            continue;
+        }
+
+        if !visible {
+            visible = true;
+            seen += 1;
+            println!("      panel seen ({seen})");
+        }
+        if link.is_none() {
+            match bus.open_normal() {
+                Ok(open) => link = Some(open),
+                // Its access rights may come a moment after the device
+                Err(e) => last_problem = Some(e),
+            }
+        }
+        let Some(open) = &link else {
+            bus.sleep(CATCH_POLL);
+            continue;
+        };
+        let mut buf = [0u8; PACKET_LEN];
+        let result = open.write(&rep_enter_bootloader()).and_then(|()| {
+            requests += 1;
+            open.read(&mut buf, CATCH_REPEAT)
+        });
+        match result {
+            // The answer came: give the panel a moment before the request is repeated
+            Ok(n) if n > 0 => bus.sleep(CATCH_REPEAT),
+            Ok(_) => (),
+            // Most likely the panel has just restarted; open it again
+            Err(e) => {
+                last_problem = Some(e);
+                link = None;
+                bus.sleep(CATCH_POLL);
+            }
+        }
+    }
+
+    let problem = last_problem.map_or(String::new(), |e| format!("\nLast problem: {e:#}"));
+    bail!(
+        "The panel did not reach Update Mode within {} minutes (seen {seen} times, {requests} requests sent). \
+         Nothing was erased.\n\
+         If it was seen but no request was sent, run the tool as root: access rights set by udev come late.\n\
+         If it is never seen, this tool cannot repair it over USB.{problem}",
+        CATCH_TIME.as_secs() / 60
     )
 }
 

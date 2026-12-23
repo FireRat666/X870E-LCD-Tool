@@ -58,6 +58,11 @@ struct Cli {
     #[arg(long)]
     no_reboot: bool,
 
+    /// For a panel that restarts again and again: wait up to 5 minutes for it and ask it for
+    /// Update Mode as soon as it appears, then flash
+    #[arg(long, conflicts_with = "no_reboot")]
+    catch: bool,
+
     /// The motherboard, instead of being asked for it. Only `x870e-extreme` is supported
     #[arg(long, value_parser = confirm::parse_board)]
     board: Option<Extreme>,
@@ -90,6 +95,11 @@ fn run(cli: &Cli, image: &Image, bus: &dyn Bus, console: &dyn Console) -> Result
     flash::find_panel(bus)?;
     confirm::confirm(console, image, cli.board)?;
 
+    if cli.catch {
+        flash::catch_update_mode(bus)?;
+        return flash::write_firmware(bus, &image.data);
+    }
+
     // Again, because the answer can take long
     match flash::find_panel(bus)? {
         Panel::Update => println!("The panel is already in Update Mode (0b05:1c82)."),
@@ -97,7 +107,9 @@ fn run(cli: &Cli, image: &Image, bus: &dyn Bus, console: &dyn Console) -> Result
             bail!("The panel is in normal mode, not in Update Mode: run again without --no-reboot")
         }
         Panel::Normal => flash::enter_update_mode(bus)?,
-        Panel::Missing => bail!("No panel found (0b05:1c83, or 0b05:1c82 in Update Mode)"),
+        Panel::Missing => bail!(
+            "No panel found (0b05:1c83, or 0b05:1c82 in Update Mode). If it appears only for moments, use --catch"
+        ),
         Panel::Unclear => bail!("More than one panel found. Nothing is sent, because it is not clear which one is meant"),
     }
     flash::write_firmware(bus, &image.data)
@@ -181,6 +193,28 @@ mod tests {
         assert!(refused(&board, &two, &console).contains("More than one"));
         let options = ["--board", "x870e-extreme", "--no-reboot"];
         assert!(refused(&options, &MockBus::normal(), &console).contains("normal mode"));
+    }
+
+    #[test]
+    fn catch_flashes_a_panel_that_appears_only_briefly() {
+        let image = image(Kind::Stock);
+        let bus = MockBus::default().with(|w| w.normal = vec![(4000, 4080), (9000, 9080)]);
+        run(&cli(&["--catch"]), &image, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        // One or more requests for Update Mode, then a normal flash
+        let expected = sequence_before(&image.data, true);
+        let sent = bus.sent();
+        let requests = sent.iter().take_while(|&packet| *packet == expected[0]).count();
+        assert!(requests >= 1);
+        assert!(sent[requests..] == expected[1..]);
+    }
+
+    #[test]
+    fn catch_asks_before_it_waits() {
+        let bus = MockBus::normal();
+        assert!(refused(&["--catch"], &bus, &MockConsole::new(&["no"])).contains("Not confirmed"));
+        assert!(refused(&["--catch"], &bus, &MockConsole::no_terminal()).contains("--board"));
+        assert!(bus.0.borrow().now.as_secs() == 0);
+        assert!(Cli::try_parse_from(["x870e-lcd-flash", "x.bin", "--catch", "--no-reboot"]).is_err());
     }
 
     #[test]
