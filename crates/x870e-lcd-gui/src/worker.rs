@@ -10,8 +10,12 @@ use eframe::egui;
 use image::{DynamicImage, RgbImage};
 
 use x870e_lcd_assets::Skin;
+use x870e_lcd_core::animation::{AnimationError, Animations, Capabilities, FileKind, Slot, State, Step, Storage};
+use x870e_lcd_core::animation_catalog::AnimationCatalog;
+use x870e_lcd_core::animation_model::PanelModel;
+use x870e_lcd_core::jpeg_stream::PanelLink;
 use x870e_lcd_core::{
-    encode_to_jpeg, DisplayMode, HardwareMonitor, HwLayout, LcdDevice, LcdError, LcdModel,
+    check_feature, encode_to_jpeg, DisplayMode, Feature, HardwareMonitor, HwLayout, LcdDevice, LcdError, LcdModel,
     SlotCatalog, SlotEntry, TelemetrySnapshot,
 };
 use x870e_lcd_preview::{render, Screen};
@@ -28,6 +32,35 @@ pub enum Command {
     Telemetry(Vec<(String, String)>),
     Upload(Upload),
     Erase(u8),
+    /// The flag cancels it.
+    Animation(AnimationJob, Arc<AtomicBool>),
+}
+
+/// How an uploaded animation is shown
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    FullScreen,
+    /// With the layout and theme of the monitor
+    Behind(HwLayout, u8),
+}
+
+/// The jobs of the tab for the user's own animations
+pub enum AnimationJob {
+    /// Only ask what the panel can do and has
+    Look,
+    Upload { slot: Slot, title: String, data: Arc<Vec<u8>>, place: Place },
+    Show { slot: Slot, place: Place, save: bool },
+    BuiltInBackground { save: bool },
+    Power { running: Option<u8>, standby: Option<u8>, save: bool },
+    Erase(Slot),
+}
+
+/// What the panel says about animations
+#[derive(Debug, Clone, Copy)]
+pub struct AnimationInfo {
+    pub capabilities: Capabilities,
+    pub state: State,
+    pub storage: Storage,
 }
 
 pub struct Upload {
@@ -48,6 +81,10 @@ pub enum Event {
     Uploaded { slot: u8, picture: Arc<RgbImage> },
     Erased { slot: u8 },
     JobFailed(String),
+    /// The panel's answer. An error: it has no animations.
+    AnimationInfo(Result<AnimationInfo, String>),
+    /// A job of the animations is over. `shown`: what the panel shows now
+    AnimationDone { text: String, shown: Option<(Slot, Place)> },
     /// A file dialog or a decoder thread of the window is done.
     Window(WindowEvent),
 }
@@ -60,6 +97,9 @@ pub enum WindowEvent {
     FirmwarePicked(std::path::PathBuf),
     PreloadPicked(std::path::PathBuf),
     MbManagerPicked(std::path::PathBuf),
+    OwnPicked(std::path::PathBuf),
+    OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
+    Converted(Result<crate::animations::OwnFile, Option<String>>),
     Extracted(Result<x870e_lcd_assets::extract::Extracted, String>),
     SkinLoaded { id: Option<String>, skin: Result<Arc<Skin>, String> },
     /// A dialog was closed without a choice, or a file could not be read.
@@ -107,6 +147,11 @@ pub fn start_device(events: Events, demo: Option<LcdModel>) -> Sender<Command> {
 
 /// Stands in for the panel. This function must stay free of any use of `LcdDevice`.
 fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
+    let mut panel = PanelModel::new(|m| {
+        m.block_time = Duration::from_millis(5);
+        m.longest_wait = Duration::from_millis(200);
+        m.load_piece = 200_000;
+    });
     for command in rx {
         match command {
             Command::Connect => events.send(Event::Connected(model)),
@@ -117,6 +162,11 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
                 events.send(Event::Uploaded { slot, picture });
             }
             Command::Erase(slot) => events.send(Event::Erased { slot }),
+            Command::Animation(job, cancel) => {
+                if let Err(e) = run_animation(model, &mut panel, job, &cancel, events, false) {
+                    events.send(Event::JobFailed(e.to_string()));
+                }
+            }
             Command::Brightness { .. }
             | Command::Mode(_)
             | Command::Monitor { .. }
@@ -140,8 +190,8 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
             }
             continue;
         }
-        let is_job = matches!(command, Command::Upload(_) | Command::Erase(_));
-        let Some(panel) = &device else {
+        let is_job = matches!(command, Command::Upload(_) | Command::Erase(_) | Command::Animation(..));
+        let Some(panel) = &mut device else {
             if is_job {
                 events.send(Event::JobFailed("The panel is not connected.".to_string()));
             }
@@ -163,8 +213,19 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
     }
 }
 
-fn run_command(panel: &LcdDevice, command: Command, events: &Events) -> Result<(), LcdError> {
+fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Result<(), LcdError> {
     match command {
+        Command::Animation(job, cancel) => {
+            let model = panel.model();
+            match run_animation(model, panel, job, &cancel, events, true) {
+                Err(AnimationError::Link(e)) => Err(e),
+                Err(e) => {
+                    events.send(Event::JobFailed(e.to_string()));
+                    Ok(())
+                }
+                Ok(()) => Ok(()),
+            }
+        }
         Command::Connect => Ok(()),
         Command::Brightness { level, standby } => panel.set_brightness_config(level, standby),
         Command::Mode(mode) => panel.set_mode(mode),
@@ -203,6 +264,114 @@ fn run_command(panel: &LcdDevice, command: Command, events: &Events) -> Result<(
             }
             events.send(Event::Erased { slot });
             Ok(())
+        }
+    }
+}
+
+/// Does a job of the animations on the panel or on the model of the demo. `keep`: remember
+/// uploads on this computer.
+fn run_animation(
+    model: LcdModel,
+    link: &mut dyn PanelLink,
+    job: AnimationJob,
+    cancel: &AtomicBool,
+    events: &Events,
+    keep: bool,
+) -> Result<(), AnimationError> {
+    let connected = check_feature(model, Feature::Animations)
+        .map_err(AnimationError::from)
+        .and_then(|()| Animations::connect(link));
+    let mut panel = match (connected, &job) {
+        (Ok(panel), _) => panel,
+        (Err(AnimationError::Link(e @ (LcdError::Hid(_) | LcdError::Usb(_)))), _) => return Err(e.into()),
+        // Not an error of a job: the tab shows it.
+        (Err(e), AnimationJob::Look) => {
+            events.send(Event::AnimationInfo(Err(e.to_string())));
+            return Ok(());
+        }
+        (Err(e), _) => return Err(e),
+    };
+    let mut step = |step: Step| {
+        events.send(Event::Progress(step.to_string()));
+        !cancel.load(Ordering::Relaxed)
+    };
+    let result = animation_job(&mut panel, job, &mut step, events, keep);
+    // Also after an error: a failed upload changes what is stored.
+    if let (Ok(state), Ok(storage)) = (panel.state(), panel.storage()) {
+        events.send(Event::AnimationInfo(Ok(AnimationInfo { capabilities: panel.capabilities, state, storage })));
+    }
+    if let Some((text, shown)) = result? {
+        events.send(Event::AnimationDone { text, shown });
+    }
+    Ok(())
+}
+
+type Done = Option<(String, Option<(Slot, Place)>)>;
+
+fn animation_job(
+    panel: &mut Animations,
+    job: AnimationJob,
+    step: &mut dyn FnMut(Step) -> bool,
+    events: &Events,
+    keep: bool,
+) -> Result<Done, AnimationError> {
+    let saved = |save: bool| if save { ", and saved" } else { "" };
+    let done = match job {
+        AnimationJob::Look => return Ok(None),
+        AnimationJob::Upload { slot, title, data, place } => {
+            panel.upload(slot, &data, step)?;
+            if keep {
+                if let Err(e) = remember(slot, &title, &data) {
+                    events.send(Event::Failed(format!("The list of animations cannot be saved: {e}")));
+                }
+            }
+            show_animation(panel, slot, place, false, step)?;
+            (format!("Stored in {slot} and on the panel."), Some((slot, place)))
+        }
+        AnimationJob::Show { slot, place, save } => {
+            show_animation(panel, slot, place, save, step)?;
+            (format!("On the panel: {slot}{}.", saved(save)), Some((slot, place)))
+        }
+        AnimationJob::BuiltInBackground { save } => {
+            panel.clear_background(save)?;
+            (format!("The monitor has its built-in background again{}.", saved(save)), None)
+        }
+        AnimationJob::Power { running, standby, save } => {
+            panel.set_power(running, standby, save, step)?;
+            (format!("Used from the next start or change of the power state{}.", saved(save)), None)
+        }
+        AnimationJob::Erase(slot) => {
+            panel.erase(slot)?;
+            if keep && slot.kind == FileKind::Avi {
+                if let Err(e) = AnimationCatalog::load().remove(slot.number) {
+                    events.send(Event::Failed(format!("The list of animations cannot be saved: {e}")));
+                }
+            }
+            (format!("The {slot} is empty."), None)
+        }
+    };
+    Ok(Some(done))
+}
+
+fn show_animation(
+    panel: &mut Animations,
+    slot: Slot,
+    place: Place,
+    save: bool,
+    step: &mut dyn FnMut(Step) -> bool,
+) -> Result<State, AnimationError> {
+    match place {
+        Place::FullScreen => panel.show(slot.number, step),
+        Place::Behind(layout, theme) => panel.set_background(slot, (layout, theme), save, step),
+    }
+}
+
+fn remember(slot: Slot, title: &str, data: &[u8]) -> std::io::Result<()> {
+    match slot.kind {
+        FileKind::Avi => AnimationCatalog::load().add(slot.number, title, data),
+        FileKind::Jpeg => {
+            let picture = image::load_from_memory(data).map_err(std::io::Error::other)?;
+            SlotCatalog::load().add_slot(SlotEntry::new(slot.number, title, data.len()), &picture)
         }
     }
 }

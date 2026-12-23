@@ -15,25 +15,28 @@ use x870e_lcd_core::{
     process_image, DisplayMode, FitMode, HwLayout, LcdModel, SensorMetric, SlotCatalog,
     TelemetrySnapshot,
 };
-use x870e_lcd_preview::{backlight_factor, Screen};
+use x870e_lcd_preview::{backlight_factor, Own, Screen};
 
+use crate::animations::OwnState;
 use crate::crop::CropWindow;
 use crate::style;
-use crate::worker::{self, Command, Event, Events, PreviewRequest, PreviewResult, WindowEvent};
+use crate::worker::{self, Command, Event, Events, Place, PreviewRequest, PreviewResult, WindowEvent};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Tab {
     Display,
     Monitor,
     Images,
+    Animations,
     Assets,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str); 4] = [
+    const ALL: [(Tab, &'static str); 5] = [
         (Tab::Display, "Display"),
         (Tab::Monitor, "Hardware Monitor"),
         (Tab::Images, "Images"),
+        (Tab::Animations, "Your Animations"),
         (Tab::Assets, "Assets"),
     ];
 }
@@ -45,6 +48,8 @@ pub enum View {
     Wallpaper(u8),
     Animation(u8),
     Slot(u8),
+    /// The user's own file with this number, full screen
+    Own(u32),
     Off,
 }
 
@@ -57,6 +62,7 @@ impl View {
             View::Wallpaper(n) => format!("Factory wallpaper {n}"),
             View::Animation(n) => format!("Built-in animation {n}"),
             View::Slot(n) => format!("Custom image in slot {n}"),
+            View::Own(_) => "Your animation".to_string(),
             View::Off => "Screen off".to_string(),
         }
     }
@@ -127,6 +133,7 @@ struct PreviewKey {
     skin: *const Skin,
     frame: usize,
     pictures: u64,
+    own: (u32, bool),
 }
 
 pub struct App {
@@ -176,6 +183,8 @@ pub struct App {
     /// An upload or erase is running.
     pub busy: bool,
     pub progress: Option<String>,
+
+    pub own: OwnState,
 
     pub packs: Vec<PackInfo>,
     pub pack: Option<String>,
@@ -261,6 +270,7 @@ impl App {
             crop: None,
             busy: false,
             progress: None,
+            own: OwnState::new(demo),
             packs: Vec::new(),
             pack: None,
             skin: Arc::new(Skin::built_in()),
@@ -293,7 +303,7 @@ impl App {
         app
     }
 
-    fn send(&self, command: Command) {
+    pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
 
@@ -347,6 +357,12 @@ impl App {
         }
     }
 
+    /// Shows a view in the preview from its beginning.
+    pub fn look_again(&mut self, view: View) {
+        self.view = view;
+        self.view_since = Instant::now();
+    }
+
     /// Sends a view to the panel.
     pub fn show(&mut self, view: View) {
         self.look_at(view);
@@ -358,6 +374,8 @@ impl App {
             View::Wallpaper(n) => self.send(Command::Mode(DisplayMode::DefaultWallpaper(n))),
             View::Animation(n) => self.send(Command::Mode(DisplayMode::Animation(n))),
             View::Slot(n) => self.send(Command::Mode(DisplayMode::CustomSlot(n))),
+            // Only the tab of the animations can show it, because it knows the slot.
+            View::Own(_) => return,
             View::Off => {
                 self.before_off = self.on_panel.filter(|v| *v != View::Off);
                 self.send(Command::Mode(DisplayMode::Off));
@@ -417,7 +435,7 @@ impl App {
         self.send(Command::Erase(slot));
     }
 
-    fn start_job(&mut self, text: String) {
+    pub fn start_job(&mut self, text: String) {
         self.busy = true;
         self.progress = Some(text);
         self.message = None;
@@ -498,6 +516,7 @@ impl App {
             match event {
                 Event::Connected(model) => {
                     self.connection = Connection::Connected(model);
+                    self.own.forget_panel();
                     self.model = Some(model);
                 }
                 Event::Disconnected(error) => {
@@ -539,6 +558,21 @@ impl App {
                     self.on_panel = Some(View::Wallpaper(0));
                     self.say(format!("Slot {slot} is empty. The panel shows factory wallpaper 0."));
                 }
+                Event::AnimationInfo(info) => self.own.set_info(info),
+                Event::AnimationDone { text, shown } => {
+                    self.busy = false;
+                    self.progress = None;
+                    if !self.demo {
+                        self.own.reload_names();
+                        self.catalog = SlotCatalog::load();
+                    }
+                    self.on_panel = match shown {
+                        Some((_, Place::FullScreen)) => Some(View::Own(self.own.number)),
+                        Some((_, Place::Behind(layout, theme))) => Some(View::Monitor(layout, theme)),
+                        None => self.on_panel,
+                    };
+                    self.say(text);
+                }
                 Event::Window(event) => self.handle_window_event(event, ctx),
             }
         }
@@ -558,6 +592,19 @@ impl App {
             WindowEvent::FirmwarePicked(path) => self.firmware_path = Some(path),
             WindowEvent::PreloadPicked(path) => self.preload_path = Some(path),
             WindowEvent::MbManagerPicked(path) => self.mb_manager_path = Some(path),
+            WindowEvent::OwnPicked(path) => self.open_own(path),
+            WindowEvent::OwnLoaded { path, file } => self.own_loaded(path, file),
+            WindowEvent::Converted(result) => {
+                (self.own.converting, self.own.loading) = (false, false);
+                if !self.busy {
+                    self.progress = None;
+                }
+                match result {
+                    Ok(file) => self.use_own(file),
+                    Err(Some(error)) => self.fail(error),
+                    Err(None) => self.say("Cancelled."),
+                }
+            }
             WindowEvent::Extracted(result) => {
                 self.extracting = false;
                 self.packs = x870e_lcd_assets::list_packs(&packs_dir());
@@ -647,6 +694,11 @@ impl App {
                 if let Some(progress) = &self.progress {
                     ui.spinner();
                     ui.label(progress);
+                    if self.own.converting || self.busy && self.tab == Tab::Animations {
+                        if style::button(ui, "Cancel", None) {
+                            self.own.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
                 } else if let Some(message) = &self.message {
                     let text = RichText::new(&message.text).color(message.color);
                     let close = ui.small_button("✕").on_hover_text("Close this message").clicked();
@@ -701,7 +753,7 @@ impl App {
         } else {
             style::note(ui, "Preview only: press Show on panel to send it", style::AMBER);
         }
-        if !matches!(self.view, View::Slot(_) | View::Off) {
+        if !matches!(self.view, View::Slot(_) | View::Own(_) | View::Off) {
             self.other_model_note(ui);
         }
         let source = match &self.skin.pack {
@@ -733,10 +785,19 @@ impl App {
             View::Monitor(_, theme) => Some(roles::theme(theme)),
             View::Wallpaper(n) => Some(roles::wallpaper(n)),
             View::Animation(n) => Some(roles::animation(n)),
-            View::Slot(_) | View::Off => None,
+            View::Slot(_) | View::Own(_) | View::Off => None,
         };
         let skin = self.skin.clone();
-        let animation = asset.and_then(|name| skin.animation(&name));
+        let own = match self.view {
+            View::Monitor(..) => self.own.background().cloned(),
+            View::Own(_) => self.own.file.as_ref().map(|f| f.shown.clone()),
+            _ => None,
+        };
+        let animation = match &own {
+            Some(Own::Movie(movie)) => Some(movie.as_ref()),
+            Some(Own::Picture(_)) => None,
+            None => asset.and_then(|name| skin.animation(&name)),
+        };
         let elapsed = self.view_since.elapsed();
         if let Some(animation) = animation {
             ctx.request_repaint_after(animation.frame_time.max(Duration::from_millis(16)));
@@ -753,12 +814,14 @@ impl App {
             skin: Arc::as_ptr(&skin),
             frame: animation.map_or(0, |a| a.index_at(elapsed)),
             pictures: self.pictures_changed,
+            own: (self.own.number, own.is_some()),
         };
         if self.preview_running || self.preview_key.as_ref() == Some(&key) {
             return;
         }
         let screen = match self.view {
-            View::Monitor(layout, theme) => Screen::Monitor { layout, theme, slots: texts },
+            View::Monitor(layout, theme) => Screen::Monitor { layout, theme, slots: texts, background: own },
+            View::Own(_) => own.map_or_else(|| Screen::Unknown("NO FILE".into()), Screen::Own),
             View::Wallpaper(n) => Screen::Wallpaper(n),
             View::Animation(n) => Screen::Animation(n),
             View::Off => Screen::Off,
@@ -794,10 +857,30 @@ impl App {
             shots.since = Instant::now();
             shots.asked = false;
         }
+        let mut wait = false;
         match shots.tab {
-            step @ 0..=3 => self.tab = Tab::ALL[step].0,
-            // the crop window with a made-up picture
+            step @ 0..=2 => self.tab = Tab::ALL[step].0,
+            // an animation behind the monitor, then its upload, then full screen
+            3 => {
+                self.tab = Tab::Animations;
+                if self.own.file.is_none() && !self.own.loading {
+                    self.own.behind = true;
+                    self.make_up_own();
+                }
+                wait = self.own.loading;
+            }
             4 => {
+                if self.on_panel.is_none() && !self.busy {
+                    self.upload_own();
+                }
+            }
+            5 => {
+                self.own.behind = false;
+                self.look_at(View::Own(self.own.number));
+                wait = self.busy;
+            }
+            // the crop window with a made-up picture
+            6 => {
                 self.tab = Tab::Images;
                 if self.crop.is_none() {
                     let gradient = RgbImage::from_fn(1600, 1000, |x, y| {
@@ -810,12 +893,16 @@ impl App {
                 }
             }
             // the smallest window
-            5 => {
+            7 => {
                 self.crop = None;
                 self.tab = Tab::Assets;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(740.0, 520.0)));
             }
             _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+        let Some(shots) = &mut self.screenshots else { return };
+        if wait {
+            shots.since = Instant::now();
         }
         if !shots.asked && shots.since.elapsed() > Duration::from_secs(2) {
             shots.asked = true;
@@ -858,6 +945,7 @@ impl eframe::App for App {
                     Tab::Display => self.display_tab(ui),
                     Tab::Monitor => self.monitor_tab(ui),
                     Tab::Images => self.images_tab(ui),
+                    Tab::Animations => self.animations_tab(ui),
                     Tab::Assets => self.assets_tab(ui),
                 }
             });

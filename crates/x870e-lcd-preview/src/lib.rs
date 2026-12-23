@@ -12,8 +12,26 @@ use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
 
 use layout::{Align, Field, SlotText, Text};
 use x870e_lcd_assets::roles::{self, LABEL_SMALL};
-use x870e_lcd_assets::{BitmapFont, Skin};
+use x870e_lcd_assets::{Animation, BitmapFont, Skin};
 use x870e_lcd_core::{HwLayout, PANEL_HEIGHT, PANEL_WIDTH};
+
+/// The user's own animation or picture
+#[derive(Debug, Clone)]
+pub enum Own {
+    Movie(Arc<Animation>),
+    Picture(Arc<RgbImage>),
+}
+
+impl PartialEq for Own {
+    /// Whether it is the same object: comparing the contents would take too long.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Movie(a), Self::Movie(b)) => Arc::ptr_eq(a, b),
+            (Self::Picture(a), Self::Picture(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 /// A screen of the panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,7 +41,11 @@ pub enum Screen {
         theme: u8,
         /// Label and value of each slot, as sent to the panel.
         slots: Vec<(String, String)>,
+        /// In place of the theme's video, with the custom firmware
+        background: Option<Own>,
     },
+    /// An uploaded animation full screen, with the custom firmware
+    Own(Own),
     Warning {
         title: String,
         value: String,
@@ -55,6 +77,7 @@ pub fn render(screen: &Screen, skin: &Skin, elapsed: Duration) -> Preview {
     match screen {
         Screen::Off => {}
         Screen::Picture(picture) => canvas.background(picture.as_ref().clone()),
+        Screen::Own(own) => canvas.own_background(own, elapsed),
         Screen::Unknown(text) => canvas.placeholder(text),
         Screen::Wallpaper(index) => {
             let name = roles::wallpaper(*index);
@@ -70,9 +93,12 @@ pub fn render(screen: &Screen, skin: &Skin, elapsed: Duration) -> Preview {
                 canvas.notes.push("The built-in animations are stored in the panel only.".into());
             }
         }
-        Screen::Monitor { layout, theme, slots } => {
+        Screen::Monitor { layout, theme, slots, background } => {
+            if let Some(own) = background {
+                canvas.own_background(own, elapsed);
+            }
             // setupVideo: the video of the theme; theme 4 shares the warning screen's
-            if !canvas.asset_background(&roles::theme(*theme), elapsed) {
+            if background.is_none() && !canvas.asset_background(&roles::theme(*theme), elapsed) {
                 let note = format!("The background video of theme {theme} is stored in the panel only.");
                 canvas.notes.push(note);
             }
@@ -115,6 +141,16 @@ impl Canvas<'_> {
                 .resize_to_fill(PANEL_WIDTH, PANEL_HEIGHT, FilterType::Triangle)
                 .to_rgb8()
         };
+    }
+
+    fn own_background(&mut self, own: &Own, elapsed: Duration) {
+        match own {
+            Own::Picture(picture) => self.background(picture.as_ref().clone()),
+            Own::Movie(movie) => match movie.frame(movie.index_at(elapsed)) {
+                Ok(frame) => self.background(frame),
+                Err(e) => self.notes.push(format!("Your animation: {e}")),
+            },
+        }
     }
 
     /// Uses the animation or the image of that name, if the pack has one.
@@ -281,7 +317,7 @@ mod tests {
     #[test]
     fn text_stands_on_the_baseline_of_the_firmware() {
         let skin = Skin::built_in();
-        let screen = Screen::Monitor { layout: HwLayout::Single, theme: 1, slots: slots() };
+        let screen = Screen::Monitor { layout: HwLayout::Single, theme: 1, slots: slots(), background: None };
         let image = render(&screen, &skin, Duration::ZERO).image;
         assert_eq!(image.dimensions(), (720, 1280));
         let (left, top, _, bottom) = bounds(&image, [255, 255, 255]).unwrap();
@@ -293,12 +329,32 @@ mod tests {
     }
 
     #[test]
+    fn an_own_animation_plays_behind_the_texts() {
+        let skin = Skin::built_in();
+        let frames = [[0, 0, 250], [0, 250, 0]].map(|color| {
+            x870e_lcd_core::encode_to_jpeg(&RgbImage::from_pixel(720, 1280, Rgb(color)), 90).unwrap()
+        });
+        let avi = x870e_lcd_core::animation_file::build_avi(&frames, 100_000);
+        let movie = Own::Movie(Arc::new(Animation::from_avi(avi).unwrap()));
+        let draw = |ms, background| {
+            let screen = Screen::Monitor { layout: HwLayout::Single, theme: 1, slots: slots(), background };
+            render(&screen, &skin, Duration::from_millis(ms)).image
+        };
+        let near = |p: &Rgb<u8>, color: [u8; 3]| p.0.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 8);
+        let (first, second) = (draw(50, Some(movie.clone())), draw(150, Some(movie.clone())));
+        assert!(near(first.get_pixel(5, 5), [0, 0, 250]) && near(second.get_pixel(5, 5), [0, 250, 0]));
+        assert!(near(draw(250, Some(movie)).get_pixel(5, 5), [0, 0, 250]));
+        // The white texts are at the same places as without it.
+        assert_eq!(bounds(&first, [255; 3]), bounds(&draw(0, None), [255; 3]));
+    }
+
+    #[test]
     fn every_screen_renders_and_text_stays_in_its_field() {
         let skin = Skin::built_in();
         let long = vec![("WWWWWWWWWWWWWWWWW".to_string(), "WWWWWWWWWWWWWWW".to_string()); 5];
         for layout in [HwLayout::Single, HwLayout::Dual, HwLayout::Triple, HwLayout::Multi] {
             for theme in 0..=4 {
-                let screen = Screen::Monitor { layout, theme, slots: long.clone() };
+                let screen = Screen::Monitor { layout, theme, slots: long.clone(), background: None };
                 let preview = render(&screen, &skin, Duration::ZERO);
                 let fields = layout::monitor_fields(layout, theme);
                 for (x, y, pixel) in preview.image.enumerate_pixels() {

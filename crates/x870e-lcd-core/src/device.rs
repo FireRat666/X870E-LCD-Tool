@@ -70,7 +70,7 @@ impl std::fmt::Display for Feature {
 }
 
 /// Refuses features that only exist for another panel, before anything is sent.
-fn check_feature(model: LcdModel, feature: Feature) -> Result<(), LcdError> {
+pub fn check_feature(model: LcdModel, feature: Feature) -> Result<(), LcdError> {
     match model {
         LcdModel::Extreme => Ok(()),
         LcdModel::Glacial => Err(LcdError::Unsupported(feature, model)),

@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for theme in 0..=4 {
             let first = if layout == HwLayout::Multi { CpuModel } else { CpuTemp };
             let name = format!("{layout:?}-theme{theme}").to_lowercase();
-            screens.push((name, Screen::Monitor { layout, theme, slots: slots(first) }));
+            screens.push((name, Screen::Monitor { layout, theme, slots: slots(first), background: None }));
         }
     }
     let (title, value) = ("CPU TEMPERATURE".into(), "95.5\u{2103}".into());

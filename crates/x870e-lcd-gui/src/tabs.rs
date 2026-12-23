@@ -1,4 +1,4 @@
-//! The contents of the four tabs.
+//! The contents of the tabs, except that of the user's own animations.
 
 use eframe::egui::{self, pos2, Color32, ComboBox, RichText, Sense, Slider, Stroke, Ui, Vec2};
 
@@ -126,7 +126,7 @@ impl App {
     }
 
     /// Layout and theme of the hardware monitor; the preview follows them.
-    fn layout_controls(&mut self, ui: &mut Ui, id: &str) {
+    pub fn layout_controls(&mut self, ui: &mut Ui, id: &str) {
         let before = self.monitor_view();
         ComboBox::from_id_salt((id, "layout"))
             .selected_text(layout_name(self.layout))
@@ -546,7 +546,7 @@ fn file_choice(ui: &mut Ui, path: Option<&std::path::Path>, choose: impl FnOnce(
 }
 
 /// A list to choose a number from.
-fn choice(
+pub fn choice(
     ui: &mut Ui,
     id: impl std::hash::Hash,
     value: &mut u8,
@@ -560,7 +560,7 @@ fn choice(
     });
 }
 
-fn shorten(text: &str, max: usize) -> String {
+pub fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
