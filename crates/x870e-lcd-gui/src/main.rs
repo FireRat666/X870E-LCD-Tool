@@ -9,7 +9,7 @@ use app::App;
 use eframe::egui::Vec2;
 
 const HELP: &str = "\
-Desktop GUI for the ASUS ROG Crosshair X870E Extreme LCD panel
+Desktop GUI for the LCD panels of the ASUS ROG Crosshair X870E motherboards (Extreme, Glacial)
 
 Usage: x870e-lcd-gui [OPTIONS]
 
@@ -19,6 +19,7 @@ Options:
   -h, --help               Print help
   -V, --version            Print version";
 
+/// Entry point for the ROG X870E LCD graphical management application.
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -47,9 +48,12 @@ fn main() -> Result<()> {
         bail!("--screenshots works with --demo only");
     }
 
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "desktop".to_string());
+    tracing::info!("Starting ROG X870E LCD Tool (session: {session_type})");
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("X870E Extreme LCD Tool")
+            .with_title("ROG X870E LCD Tool")
             .with_inner_size(Vec2::new(1080.0, 760.0))
             .with_min_inner_size(Vec2::new(740.0, 520.0))
             .with_drag_and_drop(true),
@@ -57,7 +61,7 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "X870E Extreme LCD Tool",
+        "ROG X870E LCD Tool",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, demo, screenshots)))),
     )

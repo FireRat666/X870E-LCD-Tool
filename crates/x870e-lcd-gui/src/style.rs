@@ -25,14 +25,18 @@ pub fn apply(ctx: &egui::Context) {
     ctx.style_mut(|style| style.spacing.interact_size.y = 24.0);
 }
 
-/// A titled box around controls that belong together.
-pub fn section<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
-    let frame = egui::Frame::new()
+/// The box of a section.
+fn section_frame() -> egui::Frame {
+    egui::Frame::new()
         .fill(CARD)
         .stroke(egui::Stroke::new(1.0_f32, EDGE))
         .inner_margin(egui::Margin::symmetric(14, 10))
-        .corner_radius(6.0);
-    let result = frame.show(ui, |ui| {
+        .corner_radius(6.0)
+}
+
+/// A titled box around controls that belong together.
+pub fn section<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let result = section_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title.to_uppercase()).size(11.0).monospace().color(DIM));
         ui.add_space(6.0);
@@ -95,5 +99,19 @@ fn add_button(ui: &mut Ui, button: egui::Button, blocked: Option<&str>) -> bool 
     match blocked {
         Some(reason) => response.on_disabled_hover_text(reason).clicked(),
         None => response.clicked(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that section frame styling creates expected visual properties.
+    #[test]
+    fn test_section_frame_style() {
+        let frame = section_frame();
+        assert_eq!(frame.fill, CARD);
+        assert_eq!(frame.stroke.color, EDGE);
+        assert_eq!(frame.stroke.width, 1.0);
     }
 }

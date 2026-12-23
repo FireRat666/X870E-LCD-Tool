@@ -18,7 +18,7 @@ const CANVAS: Vec2 = Vec2::new(460.0, 340.0);
 const GRIP: f32 = 16.0;
 const MIN_SCALE: f32 = 0.08;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Drag {
     Move,
     /// Resize by a corner; the signs say which way makes the frame larger.
@@ -324,5 +324,56 @@ impl App {
     fn upload_framed(&mut self, crop: CropWindow) {
         let CropWindow { name, slot, image, framing, .. } = crop;
         self.upload(slot, name, framing.quality, move || Ok(framing.apply(&image)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::Event;
+    use x870e_lcd_core::{PANEL_HEIGHT, PANEL_WIDTH};
+
+    /// Verifies that moving and the four corners are told apart.
+    #[test]
+    fn test_crop_drag_handle_variants() {
+        let frame = Rect::from_min_max(Pos2::ZERO, pos2(90.0, 160.0));
+        let mut handles = vec![Drag::Move];
+        handles.extend(corners(frame).into_iter().map(|(_, dx, dy)| Drag::Resize(dx, dy)));
+        assert_eq!(handles.len(), 5);
+        for (i, a) in handles.iter().enumerate() {
+            for (j, b) in handles.iter().enumerate() {
+                assert_eq!(a == b, i == j);
+            }
+        }
+    }
+
+    /// Verifies that each fit mode gives a picture with the dimensions of the panel.
+    #[test]
+    fn test_crop_generates_panel_sized_picture() {
+        let image = DynamicImage::ImageRgb8(RgbImage::new(400, 300));
+        for fit in [FitMode::Cover, FitMode::Fit, FitMode::Stretch] {
+            let framing = Framing { fit, center: (0.5, 0.5), scale: 1.0, quality: 85 };
+            assert_eq!(framing.apply(&image).dimensions(), (PANEL_WIDTH, PANEL_HEIGHT));
+        }
+    }
+
+    /// Verifies the preview texture and the estimated size of the crop window.
+    #[test]
+    fn test_crop_window_update_preview() {
+        let ctx = egui::Context::default();
+        let (events, rx) = Events::new(&ctx);
+        let image = Arc::new(DynamicImage::ImageRgb8(RgbImage::new(100, 100)));
+        let shown = egui::ColorImage::example();
+        let mut crop = CropWindow::new(&ctx, "test.jpg".to_string(), 2, image, shown, 80);
+
+        crop.update_preview(&events);
+        assert!(crop.running);
+        let Ok(Event::Window(WindowEvent::CropPreview { image, kilobytes })) = rx.recv() else {
+            panic!("no preview");
+        };
+        crop.set_preview(&ctx, image, kilobytes);
+        assert!(crop.preview.is_some());
+        assert!(!crop.running && crop.asked == Some(crop.framing));
+        assert!(crop.kilobytes > 0);
     }
 }

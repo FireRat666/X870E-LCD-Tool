@@ -12,7 +12,8 @@ use image::RgbImage;
 
 use x870e_lcd_assets::{pack, packs_dir, roles, AssetPack, PackInfo, Skin};
 use x870e_lcd_core::{
-    process_image, DisplayMode, FitMode, HwLayout, SensorMetric, SlotCatalog, TelemetrySnapshot,
+    process_image, DisplayMode, FitMode, HwLayout, LcdModel, SensorMetric, SlotCatalog,
+    TelemetrySnapshot,
 };
 use x870e_lcd_preview::{backlight_factor, Screen};
 
@@ -20,7 +21,7 @@ use crate::crop::CropWindow;
 use crate::style;
 use crate::worker::{self, Command, Event, Events, PreviewRequest, PreviewResult, WindowEvent};
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Tab {
     Display,
     Monitor,
@@ -97,7 +98,7 @@ pub fn overheat(sensors: &TelemetrySnapshot, limit: Option<u32>) -> Option<f32> 
 #[derive(PartialEq, Clone)]
 pub enum Connection {
     Connecting,
-    Connected,
+    Connected(LcdModel),
     Disconnected(String),
 }
 
@@ -287,8 +288,8 @@ impl App {
     /// Why something that needs the panel cannot be done now.
     pub fn blocked(&self) -> Option<&'static str> {
         match self.connection {
-            Connection::Connected if self.busy => Some("Wait until the upload or erase is done"),
-            Connection::Connected => None,
+            Connection::Connected(_) if self.busy => Some("Wait until the upload or erase is done"),
+            Connection::Connected(_) => None,
             Connection::Connecting => Some("Connecting to the panel..."),
             Connection::Disconnected(_) => Some("The panel is not connected: press Reconnect at the top"),
         }
@@ -471,7 +472,7 @@ impl App {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                Event::Connected => self.connection = Connection::Connected,
+                Event::Connected(model) => self.connection = Connection::Connected(model),
                 Event::Disconnected(error) => {
                     self.connection = Connection::Disconnected(error);
                     self.on_panel = None;
@@ -579,16 +580,18 @@ impl App {
                 let bar = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(3.0, 26.0));
                 ui.painter().rect_filled(bar, 1.0, style::RED);
                 ui.add_space(10.0);
-                let title = RichText::new("X870E EXTREME LCD TOOL").color(style::RED).strong().size(17.0);
+                let title = RichText::new("ROG X870E LCD TOOL").color(style::RED).strong().size(17.0);
                 ui.heading(title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (text, color) = match self.connection {
-                        Connection::Connected if self.demo => ("Demo, no panel", style::AMBER),
-                        Connection::Connected => ("Connected", style::GREEN),
-                        Connection::Connecting => ("Connecting...", style::AMBER),
-                        Connection::Disconnected(_) => ("Not connected", style::ERROR),
+                        Connection::Connected(_) if self.demo => ("Demo, no panel".to_string(), style::AMBER),
+                        Connection::Connected(model) => {
+                            (format!("Connected ({})", model.display_name()), style::GREEN)
+                        },
+                        Connection::Connecting => ("Connecting...".to_string(), style::AMBER),
+                        Connection::Disconnected(_) => ("Not connected".to_string(), style::ERROR),
                     };
-                    style::status(ui, text, color);
+                    style::status(ui, &text, color);
                     if matches!(self.connection, Connection::Disconnected(_)) {
                         ui.add_space(6.0);
                         if style::button(ui, "Reconnect", None) {
@@ -833,6 +836,19 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verifies that tab variants can be switched, compared, and formatted.
+    #[test]
+    fn test_active_tab_variants() {
+        let tab = Tab::Display;
+        assert_eq!(tab, Tab::Display);
+        assert_ne!(tab, Tab::Monitor);
+        assert_ne!(tab, Tab::Images);
+
+        let copied = tab;
+        assert_eq!(copied, Tab::Display);
+        assert_eq!(format!("{tab:?}"), "Display");
+    }
 
     #[test]
     fn the_hottest_temperature_replaces_the_first_slot() {

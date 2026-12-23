@@ -11,8 +11,8 @@ use image::{DynamicImage, RgbImage};
 
 use x870e_lcd_assets::Skin;
 use x870e_lcd_core::{
-    encode_to_jpeg, DisplayMode, HardwareMonitor, HwLayout, LcdDevice, LcdError, SlotCatalog,
-    SlotEntry, TelemetrySnapshot,
+    encode_to_jpeg, DisplayMode, HardwareMonitor, HwLayout, LcdDevice, LcdError, LcdModel,
+    SlotCatalog, SlotEntry, TelemetrySnapshot,
 };
 use x870e_lcd_preview::{render, Screen};
 
@@ -38,7 +38,7 @@ pub struct Upload {
 }
 
 pub enum Event {
-    Connected,
+    Connected(LcdModel),
     Disconnected(String),
     /// A command failed, but the panel is still there.
     Failed(String),
@@ -108,7 +108,7 @@ pub fn start_device(events: Events, demo: bool) -> Sender<Command> {
 fn run_demo(rx: &Receiver<Command>, events: &Events) {
     for command in rx {
         match command {
-            Command::Connect => events.send(Event::Connected),
+            Command::Connect => events.send(Event::Connected(LcdModel::Extreme)),
             Command::Upload(upload) => {
                 events.send(Event::Progress(format!("Uploading to slot {} (demo)...", upload.slot)));
                 std::thread::sleep(Duration::from_secs(1));
@@ -131,8 +131,9 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
             device = None; // close it first: it cannot be opened twice
             match LcdDevice::open() {
                 Ok(opened) => {
+                    let model = opened.model();
                     device = Some(opened);
-                    events.send(Event::Connected);
+                    events.send(Event::Connected(model));
                 }
                 Err(e) => events.send(Event::Disconnected(explain(&e))),
             }
@@ -214,8 +215,8 @@ fn explain(error: &LcdError) -> String {
     } else if matches!(error, LcdError::Usb(rusb_error) if rusb_error.to_string().contains("busy")) {
         "Another program uses the panel. Close it (or stop the x870e-lcd service), then press Reconnect."
     } else if matches!(error, LcdError::Hid(_) | LcdError::Usb(_) | LcdError::NotFound(..)) {
-        "Check that the panel shows up in lsusb as 0b05:1c83 and that no other program uses it, \
-         then press Reconnect."
+        "Check that the panel shows up in lsusb as 0b05:1c83 (Extreme) or 0b05:1d93 (Glacial) \
+         and that no other program uses it, then press Reconnect."
     } else {
         "Try again. If it keeps failing, press Reconnect."
     };

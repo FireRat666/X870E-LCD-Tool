@@ -1,4 +1,4 @@
-//! Core library for ASUS ROG Crosshair X870E Extreme 5-inch Motherboard LCD Panel.
+//! Core library for ASUS ROG Crosshair X870E Motherboard 5-inch LCD Panels.
 
 pub mod protocol;
 pub mod device;
@@ -11,8 +11,9 @@ pub mod catalog;
 pub use device::{HidChannel, LcdDevice, LcdError};
 pub use rusb::Error as UsbError;
 pub use protocol::{
-    DisplayMode, HwLayout, CUSTOM_SLOT_COUNT, FRAME_BYTES_PER_PIXEL, FRAME_HEIGHT, FRAME_RAW_SIZE, FRAME_WIDTH,
-    PANEL_HEIGHT, PANEL_WIDTH,
+    DisplayMode, HwLayout, LcdModel, CUSTOM_SLOT_COUNT, FRAME_BYTES_PER_PIXEL, FRAME_HEIGHT,
+    FRAME_RAW_SIZE, FRAME_WIDTH, LCD_PRODUCT_ID, LCD_PRODUCT_ID_EXTREME, LCD_PRODUCT_ID_GLACIAL,
+    PANEL_HEIGHT, PANEL_WIDTH, SUPPORTED_PRODUCT_IDS,
 };
 pub use hwmon::{HardwareMonitor, TelemetrySnapshot, SensorMetric};
 pub use image::{
