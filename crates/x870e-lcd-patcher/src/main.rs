@@ -2,12 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use x870e_lcd_patcher::{
-    apply_streaming_patch, calculate_sum32, diff_firmware, is_streaming_patched, verify_checksum,
-    EXPECTED_FW_SIZE, STOCK_FW_SUM32, STREAMING_PATCHES,
+    apply_streaming_patch, calculate_sum32, diff_firmware, identify_firmware,
+    is_streaming_patched, verify_checksum, KnownFirmware, STREAMING_PATCHES,
 };
 
 #[derive(Parser)]
@@ -65,33 +65,28 @@ fn handle_info(path: &Path) -> Result<()> {
     println!("=== Firmware Binary Info: {} ===", path.display());
     println!("File Size: {} bytes (0x{:06x})", data.len(), data.len());
 
-    let (calc, _stored) = match verify_checksum(&data) {
-        Ok((calc, stored)) => {
-            println!("Sum32 Checksum: 0x{:08x} (VALID ✓)", calc);
-            (calc, stored)
-        }
-        Err(e) => {
-            let calc = calculate_sum32(&data).unwrap_or(0);
-            let stored = if data.len() >= 4 {
-                u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap())
-            } else {
-                0
-            };
-            println!("Sum32 Checksum: calculated 0x{:08x}, stored 0x{:08x} (INVALID ✗: {})", calc, stored, e);
-            (calc, stored)
-        }
-    };
-
-    if calc == STOCK_FW_SUM32 {
-        println!("Match: Official stock ASUS FW 0109");
+    match verify_checksum(&data) {
+        Ok((calc, _)) => println!("Sum32 Checksum: 0x{:08x} (VALID ✓)", calc),
+        Err(e) => println!("Sum32 Checksum: INVALID ✗: {}", e),
     }
 
-    let patched = is_streaming_patched(&data);
+    let known = identify_firmware(&data);
+    println!("\nFirmware (compared byte for byte):");
+    match &known {
+        Ok(KnownFirmware::Stock) => println!("  [✓] Official stock ASUS FW 0109"),
+        Ok(KnownFirmware::StreamingPatched) => {
+            println!("  [✓] Stock ASUS FW 0109 with the video streaming patch, nothing else changed")
+        }
+        Err(e) => println!("  [✗] Not recognized: {}", e),
+    }
+
     println!("\nVideo Streaming Patch Status:");
-    if patched {
+    if known.is_ok() && is_streaming_patched(&data) {
         println!("  [✓] Video Streaming Patch: Applied (Tear-Free Live Video Streaming Ready)");
+    } else if is_streaming_patched(&data) {
+        println!("  [!] The bytes of the patch are there, but the rest of the file is damaged or modified");
     } else {
-        println!("  [ ] Video Streaming Patch: Stock / Unpatched");
+        println!("  [ ] Video Streaming Patch: not applied");
     }
 
     Ok(())
@@ -100,33 +95,15 @@ fn handle_info(path: &Path) -> Result<()> {
 /// Applies the video streaming patch to an official stock firmware image.
 fn handle_patch(input: &Path, output: &Path) -> Result<()> {
     let mut data = fs::read(input).with_context(|| format!("Failed to read {}", input.display()))?;
-    if data.len() < EXPECTED_FW_SIZE {
-        bail!(
-            "Input file size ({} bytes) is smaller than expected 0109 firmware ({} bytes)",
-            data.len(),
-            EXPECTED_FW_SIZE
-        );
-    }
-    if data.len() != EXPECTED_FW_SIZE {
-        bail!(
-            "Input file size ({} bytes) does not match expected 0109 firmware ({} bytes)",
-            data.len(),
-            EXPECTED_FW_SIZE
-        );
-    }
+    let before = apply_streaming_patch(&mut data).with_context(|| {
+        format!(
+            "{} was not patched. The input must be exactly the official ASUS FW 0109 \
+             (ALDR4-S7R7-0109.bin); a damaged file is not repaired. Get a new copy from ASUS",
+            input.display()
+        )
+    })?;
 
-    let (calc, _stored) = verify_checksum(&data)
-        .context("Input firmware failed checksum verification")?;
-
-    if calc != STOCK_FW_SUM32 && !is_streaming_patched(&data) {
-        bail!(
-            "Input firmware checksum (0x{:08x}) does not match stock 0109 firmware (0x{:08x})",
-            calc,
-            STOCK_FW_SUM32
-        );
-    }
-
-    if is_streaming_patched(&data) {
+    if before == KnownFirmware::StreamingPatched {
         println!("Firmware already has the video streaming patch applied.");
         fs::write(output, &data).with_context(|| format!("Failed to write {}", output.display()))?;
         return Ok(());
@@ -134,11 +111,9 @@ fn handle_patch(input: &Path, output: &Path) -> Result<()> {
 
     println!("Applying Video Streaming Patch to {}...", input.display());
     for patch in STREAMING_PATCHES {
-        println!("  -> Applying {}: {}", patch.name, patch.description);
+        println!("  -> {}: {}", patch.name, patch.description);
     }
-
-    let new_checksum = apply_streaming_patch(&mut data)
-        .context("Failed to apply patch. Ensure input is official stock ASUS FW 0109 (ALDR4-S7R7-0109.bin).")?;
+    let new_checksum = calculate_sum32(&data)?;
 
     fs::write(output, &data).with_context(|| format!("Failed to write {}", output.display()))?;
 

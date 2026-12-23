@@ -1,5 +1,6 @@
 //! Firmware patch definitions and checksum utilities for ASUS ROG X870E LCD.
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Known official firmware 0109 size in bytes (8,384,512 bytes = 0x7FF000).
@@ -7,6 +8,21 @@ pub const EXPECTED_FW_SIZE: usize = 8_384_512;
 
 /// Known official firmware 0109 expected Sum32 checksum.
 pub const STOCK_FW_SUM32: u32 = 0x0383db44;
+
+/// SHA-256 of the complete official firmware 0109 (ALDR4-S7R7-0109.bin).
+pub const STOCK_FW_SHA256: [u8; 32] = [
+    0xc6, 0x5c, 0x8a, 0x73, 0xed, 0x12, 0x34, 0x28, 0x99, 0x75, 0xc0, 0xfb, 0x0c, 0x11, 0x28, 0xc2,
+    0xd4, 0xda, 0xa3, 0x97, 0x30, 0x67, 0x54, 0x36, 0x53, 0x19, 0xc7, 0x5d, 0xf7, 0x28, 0x97, 0xf9,
+];
+
+/// A firmware image this tool knows byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownFirmware {
+    /// Exactly the official firmware 0109.
+    Stock,
+    /// The official firmware 0109 with the complete streaming patch, and nothing else changed.
+    StreamingPatched,
+}
 
 #[derive(Error, Debug)]
 pub enum PatchError {
@@ -23,6 +39,8 @@ pub enum PatchError {
     OutOfBounds { offset: usize, len: usize, size: usize },
     #[error("Checksum verification failed: calculated 0x{calculated:08x}, stored 0x{stored:08x}")]
     ChecksumMismatch { calculated: u32, stored: u32 },
+    #[error("The image is neither the official firmware 0109 nor that firmware with the known streaming patch: at least one byte is different")]
+    UnknownImage,
 }
 
 /// Description of a single binary patch
@@ -194,12 +212,60 @@ pub fn apply_patches(data: &mut [u8], patches: &[&Patch]) -> Result<u32, PatchEr
     Ok(new_sum)
 }
 
-/// Applies the complete video streaming patch to stock firmware and updates Sum32.
-pub fn apply_streaming_patch(data: &mut [u8]) -> Result<u32, PatchError> {
-    apply_patches(data, &STREAMING_PATCHES)
+/// Recognizes an image by all of its bytes, not only by the patched places.
+///
+/// A patched image is accepted when it becomes exactly the stock image once every known
+/// patch is taken back. Nothing is repaired: an image with a wrong Sum32 is an error.
+pub fn identify_firmware(data: &[u8]) -> Result<KnownFirmware, PatchError> {
+    identify_against(data, &STOCK_FW_SHA256)
 }
 
-/// Checks if firmware already has the complete video streaming patch applied.
+fn identify_against(data: &[u8], stock_sha256: &[u8; 32]) -> Result<KnownFirmware, PatchError> {
+    if data.len() != EXPECTED_FW_SIZE {
+        return Err(PatchError::InvalidSize {
+            expected: EXPECTED_FW_SIZE,
+            actual: data.len(),
+        });
+    }
+    verify_checksum(data)?;
+    if Sha256::digest(data).as_slice() == stock_sha256 {
+        return Ok(KnownFirmware::Stock);
+    }
+    if !is_streaming_patched(data) {
+        return Err(PatchError::UnknownImage);
+    }
+
+    let mut original = data.to_vec();
+    for patch in STREAMING_PATCHES {
+        original[patch.offset..patch.offset + patch.expected.len()].copy_from_slice(patch.expected);
+    }
+    let sum = calculate_sum32(&original)?;
+    let last = original.len() - 4;
+    original[last..].copy_from_slice(&sum.to_le_bytes());
+    if Sha256::digest(&original).as_slice() == stock_sha256 {
+        Ok(KnownFirmware::StreamingPatched)
+    } else {
+        Err(PatchError::UnknownImage)
+    }
+}
+
+/// Applies the complete video streaming patch to stock firmware and updates Sum32.
+/// An image which already has the patch is left as it is; any other image is refused.
+/// Returns what the image was before.
+pub fn apply_streaming_patch(data: &mut [u8]) -> Result<KnownFirmware, PatchError> {
+    patch_against(data, &STOCK_FW_SHA256)
+}
+
+fn patch_against(data: &mut [u8], stock_sha256: &[u8; 32]) -> Result<KnownFirmware, PatchError> {
+    let before = identify_against(data, stock_sha256)?;
+    if before == KnownFirmware::Stock {
+        apply_patches(data, &STREAMING_PATCHES)?;
+    }
+    Ok(before)
+}
+
+/// Checks only that the bytes of the streaming patch are present. The rest of the image can
+/// still be damaged: use [`identify_firmware`] to decide whether an image is good.
 pub fn is_streaming_patched(data: &[u8]) -> bool {
     if data.len() < EXPECTED_FW_SIZE {
         return false;
@@ -280,7 +346,7 @@ mod tests {
 
         assert!(!is_streaming_patched(&data));
 
-        let sum = apply_streaming_patch(&mut data).unwrap();
+        let sum = apply_patches(&mut data, &STREAMING_PATCHES).unwrap();
         for patch in STREAMING_PATCHES {
             assert_eq!(
                 &data[patch.offset..patch.offset + patch.replacement.len()],
@@ -291,6 +357,94 @@ mod tests {
         assert_eq!(calc, sum);
         assert_eq!(stored, sum);
         assert!(is_streaming_patched(&data));
+    }
+
+    /// A stand-in for the stock image, which is not part of this repository, and its SHA-256.
+    fn synthetic_stock() -> (Vec<u8>, [u8; 32]) {
+        let mut data: Vec<u8> = (0..EXPECTED_FW_SIZE).map(|i| (i % 251) as u8).collect();
+        for patch in STREAMING_PATCHES {
+            data[patch.offset..patch.offset + patch.expected.len()].copy_from_slice(patch.expected);
+        }
+        fix_sum(&mut data);
+        let sha = Sha256::digest(&data).into();
+        (data, sha)
+    }
+
+    fn fix_sum(data: &mut [u8]) {
+        let sum = calculate_sum32(data).unwrap();
+        let last = data.len() - 4;
+        data[last..].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    #[test]
+    fn recognizes_stock_and_the_complete_patch() {
+        let (mut data, sha) = synthetic_stock();
+        assert_eq!(identify_against(&data, &sha).unwrap(), KnownFirmware::Stock);
+        assert_eq!(patch_against(&mut data, &sha).unwrap(), KnownFirmware::Stock);
+        assert_eq!(identify_against(&data, &sha).unwrap(), KnownFirmware::StreamingPatched);
+
+        // Patching again changes nothing
+        let once = data.clone();
+        assert_eq!(patch_against(&mut data, &sha).unwrap(), KnownFirmware::StreamingPatched);
+        assert_eq!(data, once);
+
+        // The synthetic image is not the real one
+        assert!(matches!(identify_firmware(&data), Err(PatchError::UnknownImage)));
+    }
+
+    #[test]
+    fn refuses_damaged_images_and_leaves_them_alone() {
+        let (stock, sha) = synthetic_stock();
+        let mut patched = stock.clone();
+        patch_against(&mut patched, &sha).unwrap();
+
+        for good in [&stock, &patched] {
+            // One wrong byte, the Sum32 no longer fits
+            let mut bad = good.clone();
+            bad[0x12_3456] ^= 1;
+            assert!(matches!(identify_against(&bad, &sha), Err(PatchError::ChecksumMismatch { .. })));
+
+            // The same with a "repaired" Sum32
+            fix_sum(&mut bad);
+            assert!(matches!(identify_against(&bad, &sha), Err(PatchError::UnknownImage)));
+            let before = bad.clone();
+            assert!(patch_against(&mut bad, &sha).is_err());
+            assert_eq!(bad, before);
+
+            // Only the Sum32 itself is wrong
+            let mut bad = good.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(matches!(identify_against(&bad, &sha), Err(PatchError::ChecksumMismatch { .. })));
+
+            // Too short, too long
+            assert!(matches!(
+                identify_against(&good[..good.len() - 4096], &sha),
+                Err(PatchError::InvalidSize { .. })
+            ));
+            let mut long = good.clone();
+            long.extend([0; 4096]);
+            assert!(matches!(identify_against(&long, &sha), Err(PatchError::InvalidSize { .. })));
+        }
+    }
+
+    #[test]
+    fn refuses_half_of_the_patch() {
+        let (mut data, sha) = synthetic_stock();
+        apply_patches(&mut data, &[&PATCH_VSYNC_RELOAD]).unwrap();
+        assert!(matches!(identify_against(&data, &sha), Err(PatchError::UnknownImage)));
+    }
+
+    /// Runs only when X870E_STOCK_FIRMWARE names the official file.
+    #[test]
+    fn real_stock_image_if_available() {
+        let Some(path) = std::env::var_os("X870E_STOCK_FIRMWARE") else {
+            return;
+        };
+        let mut data = std::fs::read(path).unwrap();
+        assert_eq!(calculate_sum32(&data).unwrap(), STOCK_FW_SUM32);
+        assert_eq!(identify_firmware(&data).unwrap(), KnownFirmware::Stock);
+        apply_streaming_patch(&mut data).unwrap();
+        assert_eq!(identify_firmware(&data).unwrap(), KnownFirmware::StreamingPatched);
     }
 
     #[test]
