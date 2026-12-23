@@ -14,8 +14,8 @@
 //!   5. `ec 2f "DevRst"`                   -> ACK `ec 2f 00` (verify + reboot)
 //!
 //! The bootloader verifies the image (including the trailing Sum32) before
-//! accepting DevRst; this tool recomputes the trailing Sum32 automatically
-//! unless `--no-fix-checksum` is given.
+//! accepting DevRst. This tool never changes an image: it refuses one whose Sum32
+//! does not fit.
 
 use std::fs;
 use std::path::PathBuf;
@@ -26,7 +26,10 @@ use clap::Parser;
 use hidapi::{HidApi, HidDevice};
 use rusb::{DeviceHandle, GlobalContext};
 use tracing::debug;
-use x870e_lcd_patcher::{calculate_sum32, is_streaming_patched, EXPECTED_FW_SIZE, STOCK_FW_SUM32};
+
+mod image;
+
+use image::Policy;
 
 /// App firmware VID:PID ("Motherboard LCD Panel")
 const ASUS_VENDOR_ID: u16 = 0x0b05;
@@ -41,6 +44,11 @@ const BULK_EP_OUT: u8 = 0x02;
 /// Destination address of the firmware region in SPI NOR (bootloader occupies 0..1 MB).
 const DEFAULT_FLASH_ADDR: u32 = 0x0010_0000;
 const BULK_CHUNK_SIZE: usize = 4096;
+/// Shown for every custom image.
+const CUSTOM_WARNING: &str = "\
+WARNING: this is custom firmware. The checks found no reason why it cannot start, but they
+cannot prove that it starts. If it does not start and does not reach Update Mode by itself,
+USB cannot repair the panel, and the motherboard may have to go back to ASUS.";
 const BULK_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validates that the flash address is at or above `DEFAULT_FLASH_ADDR`.
@@ -70,17 +78,19 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// Do not rewrite an invalid trailing Sum32 (exact-stock images)
-    #[arg(long)]
-    no_fix_checksum: bool,
-
     /// Skip the bootloader-entry magic (device already in update mode, PID 0x1c82)
     #[arg(long)]
     no_reboot: bool,
 
-    /// Allow flashing unrecognized or custom firmware images (bypasses stock/streaming-patch validation)
+    /// Allow custom firmware. The image must pass checks that find many images which cannot
+    /// start, but no check can prove that an image starts
     #[arg(long)]
     allow_custom: bool,
+
+    /// Allow custom firmware without the recovery marker. If it does not start, the panel may
+    /// be lost until ASUS repairs the board
+    #[arg(long, requires = "allow_custom")]
+    no_recovery_i_accept_the_risk: bool,
 
     /// SPI NOR destination address
     #[arg(long, default_value_t = DEFAULT_FLASH_ADDR, value_parser = validate_flash_addr)]
@@ -252,63 +262,6 @@ fn rep_devrst() -> [u8; PACKET_LEN] {
     p
 }
 
-/// Validates the image and (unless disabled) fixes the trailing Sum32 in place.
-fn prepare_image(path: &PathBuf, no_fix_checksum: bool, allow_custom: bool) -> Result<Vec<u8>> {
-    let mut image = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    println!(
-        "Image: {}  ({} bytes = 0x{:x})",
-        path.display(),
-        image.len(),
-        image.len()
-    );
-
-    if image.len() < 8 || image.len() % 4 != 0 {
-        bail!("Image size {} is not a multiple of 4 (min 8 bytes)", image.len());
-    }
-
-    if image.len() != EXPECTED_FW_SIZE || image.len() % BULK_CHUNK_SIZE != 0 {
-        bail!(
-            "Invalid firmware size: {} bytes. Expected exactly {} bytes (4096-byte aligned)",
-            image.len(),
-            EXPECTED_FW_SIZE
-        );
-    }
-
-    let calc = calculate_sum32(&image)?;
-    let stored = u32::from_le_bytes(image[image.len() - 4..].try_into().unwrap());
-    if calc == stored {
-        println!("  Sum32 valid: 0x{calc:08x}");
-    } else if no_fix_checksum {
-        println!(
-            "  WARNING: Sum32 INVALID (calc 0x{calc:08x}, stored 0x{stored:08x}); bootloader may reject DevRst."
-        );
-    } else {
-        let last = image.len() - 4;
-        image[last..].copy_from_slice(&calc.to_le_bytes());
-        println!("  Sum32 fixed: 0x{stored:08x} -> 0x{calc:08x}");
-    }
-
-    let is_stock = calc == STOCK_FW_SUM32 || stored == STOCK_FW_SUM32;
-    let is_patched = is_streaming_patched(&image);
-
-    if is_stock {
-        println!("  Firmware validation: Official Stock Image verified (Sum32 0x{STOCK_FW_SUM32:08x})");
-    } else if is_patched {
-        println!("  Firmware validation: Streaming Patched Image verified");
-    } else if allow_custom {
-        println!("  WARNING: Unrecognized or custom firmware image allowed via --allow-custom.");
-    } else {
-        bail!(
-            "Firmware verification failed: Image is neither recognized stock (Sum32 0x{STOCK_FW_SUM32:08x}) \
-             nor a verified streaming-patched firmware.\n\
-             Flashing an invalid image may permanently brick the LCD panel.\n\
-             To bypass this safety check and flash custom firmware, re-run with --allow-custom."
-        );
-    }
-
-    Ok(image)
-}
-
 /// Sends the bootloader-entry magic and waits for the device to re-enumerate
 /// as the Update Mode device (PID 0x1c82).
 fn enter_bootloader() -> Result<()> {
@@ -359,17 +312,20 @@ fn run(cli: &Cli) -> Result<()> {
             DEFAULT_FLASH_ADDR
         );
     }
-    let image = prepare_image(&cli.firmware, cli.no_fix_checksum, cli.allow_custom)?;
-
-    if image.len() % BULK_CHUNK_SIZE != 0 {
-        println!(
-            "  NOTE: image is not {}-aligned ({} % {} = {})",
-            BULK_CHUNK_SIZE,
-            image.len(),
-            BULK_CHUNK_SIZE,
-            image.len() % BULK_CHUNK_SIZE
-        );
+    let policy = Policy {
+        allow_custom: cli.allow_custom,
+        allow_no_recovery: cli.no_recovery_i_accept_the_risk,
+    };
+    let data = fs::read(&cli.firmware)
+        .with_context(|| format!("Failed to read {}", cli.firmware.display()))?;
+    let checked = image::check(&cli.firmware.display().to_string(), data, policy)?;
+    println!("Image:   {}", checked.name);
+    println!("Version: {}", checked.version);
+    println!("Kind:    {}", checked.kind.describe());
+    if checked.kind.is_custom() {
+        println!("{CUSTOM_WARNING}");
     }
+    let image = checked.data;
     let packets = image.len().div_ceil(BULK_CHUNK_SIZE);
 
     if cli.dry_run {
