@@ -10,16 +10,21 @@ mod streamer;
 mod transport;
 mod video;
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use tracing::info;
 use x870e_lcd_core::{FRAME_RAW_SIZE, HardwareMonitor};
 
 use crate::gui::StreamGuiApp;
+use crate::clock::SystemClock;
+use crate::playback::{Playback, RawPipe, Taken};
 use crate::renderer::{DashboardData, ThemeColor};
+use crate::streamer::{PACING_WARNING, SAFE_PACING_MS};
+
+/// Time between two readings of the sensors
+const SENSOR_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 #[command(name = "x870e-lcd-stream")]
@@ -50,7 +55,7 @@ enum Commands {
         #[arg(long)]
         pack: Option<String>,
 
-        /// Hardware settling delay between frames in milliseconds (default: 250ms = ~2.0 FPS)
+        /// Wait after each frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
     },
@@ -60,7 +65,7 @@ enum Commands {
         /// Path to the video file
         path: PathBuf,
 
-        /// Hardware settling delay between frames in milliseconds (default: 200ms)
+        /// Wait after each frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 200)]
         pacing_ms: u64,
 
@@ -79,7 +84,7 @@ enum Commands {
         #[arg(default_value = "vertical-split")]
         pattern: String,
 
-        /// Hardware settling delay in milliseconds
+        /// Wait after each frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
     },
@@ -96,10 +101,19 @@ enum Commands {
 
     /// Read raw 720x1280 BGRA8888 frames from standard input (e.g. piped from ffmpeg)
     Pipe {
-        /// Hardware settling delay in milliseconds (default: 250ms)
+        /// Wait after each frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
+
+        /// Frames per second of the input. Without this option each frame counts as due when
+        /// it arrives, so the writing program must keep the time (ffmpeg -re)
+        #[arg(long, value_parser = parse_fps)]
+        fps: Option<f64>,
     },
+}
+
+fn parse_fps(text: &str) -> Result<f64, String> {
+    text.parse().ok().filter(|fps| (0.1..=1000.0).contains(fps)).ok_or("not a number from 0.1 to 1000".into())
 }
 
 /// Main entry point for the x870e-lcd-stream application.
@@ -116,7 +130,7 @@ fn main() -> Result<()> {
         Some(Commands::Video { path, pacing_ms, scale, rotation }) => run_cli_video(&path, pacing_ms, &scale, rotation),
         Some(Commands::Pattern { pattern, pacing_ms }) => run_cli_pattern(&pattern, pacing_ms),
         Some(Commands::Image { path, fill }) => run_cli_image(&path, fill),
-        Some(Commands::Pipe { pacing_ms }) => run_cli_pipe(pacing_ms),
+        Some(Commands::Pipe { pacing_ms, fps }) => run_cli_pipe(pacing_ms, fps),
     }
 }
 
@@ -179,8 +193,13 @@ fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<
     println!("Starting live dashboard stream to ROG X870E LCD (pacing: {}ms)...", pacing_ms);
     println!("Press Ctrl+C to stop.");
 
-    let handle = streamer::start_stream_worker(
-        move |buf, stats| {
+    let mut last_reading: Option<Instant> = None;
+    let handle = streamer::start_stream(
+        move |buf: &mut Vec<u8>, stats: &streamer::StreamerStats| {
+            if last_reading.is_some_and(|t| t.elapsed() < SENSOR_INTERVAL) {
+                return Ok(Taken::Nothing);
+            }
+            last_reading = Some(Instant::now());
             let snap = hw_mon.refresh();
             dash_data.cpu_usage = snap.cpu_usage_pct;
             if let Some(t) = snap.cpu_temp_c {
@@ -200,31 +219,49 @@ fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<
 
             dash_data.net_rx_kbps = snap.net_rx_kbps;
             dash_data.net_tx_kbps = snap.net_tx_kbps;
-            dash_data.fps = stats.get_fps();
+            dash_data.fps = stats.fps();
 
             renderer::render_dashboard(&dash_data, buf);
-            Ok(true)
+            Ok(Taken::Frame)
         },
         pacing_ms,
+        |_| {},
     )?;
 
     // Wait for Ctrl+C or worker termination
     wait_for_stream(handle)
 }
 
-/// Waits for a stream to complete or until interrupted by SIGINT (Ctrl+C).
+fn warn_about_pacing(pacing_ms: u64) {
+    if pacing_ms < SAFE_PACING_MS {
+        eprintln!("Warning: {PACING_WARNING}");
+    }
+}
+
+/// Waits until the stream ends or Ctrl+C is pressed, and shows its numbers.
 fn wait_for_stream(mut handle: streamer::StreamerHandle) -> Result<()> {
-    let running = handle.stats().running.clone();
+    let stats = handle.stats().clone();
+    warn_about_pacing(stats.pacing_ms.load(std::sync::atomic::Ordering::Relaxed));
+    let running = stats.running.clone();
     let _ = ctrlc::set_handler(move || {
         running.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 
-    while handle.stats().running.load(std::sync::atomic::Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(100));
+    let live = io::stdout().is_terminal();
+    while stats.is_running() {
+        if live {
+            print!("\r\x1b[K{}", stats.summary());
+            let _ = io::stdout().flush();
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     handle.stop();
-    Ok(())
+    println!("{}{}", if live { "\r\x1b[K" } else { "" }, stats.summary());
+    match stats.error() {
+        Some(error) => bail!("Streaming failed: {error}"),
+        None => Ok(()),
+    }
 }
 
 /// Plays and streams a video file to the LCD panel via CLI.
@@ -242,21 +279,11 @@ fn run_cli_video(path: &PathBuf, pacing_ms: u64, scale: &str, rotation: u32) -> 
         _ => media::Rotation::Rot0,
     };
 
-    let mut player = video::VideoPlayer::new();
-    player.load(path, config)?;
-
     println!("Streaming video '{}' to ROG X870E LCD (pacing: {}ms)...", path.display(), pacing_ms);
     println!("Press Ctrl+C to stop.");
 
-    let handle = streamer::start_stream_worker(
-        move |buf, _stats| {
-            let ok = player.read_frame(buf);
-            Ok(ok)
-        },
-        pacing_ms,
-    )?;
-
-    wait_for_stream(handle)
+    let playback = video::play_file(path, &config, &SystemClock::new())?;
+    wait_for_stream(streamer::start_stream(playback, pacing_ms, |_| {})?)
 }
 
 /// Streams a dynamic test pattern to the LCD panel via CLI.
@@ -267,13 +294,14 @@ fn run_cli_pattern(pattern: &str, pacing_ms: u64) -> Result<()> {
     println!("Streaming pattern '{}' to ROG X870E LCD...", pattern);
     println!("Press Ctrl+C to stop.");
 
-    let handle = streamer::start_stream_worker(
-        move |buf, _stats| {
+    let handle = streamer::start_stream(
+        move |buf: &mut Vec<u8>, _: &streamer::StreamerStats| {
             renderer::render_pattern(&pattern_owned, frame_count, buf);
             frame_count = frame_count.wrapping_add(1);
-            Ok(true)
+            Ok(Taken::Frame)
         },
         pacing_ms,
+        |_| {},
     )?;
 
     wait_for_stream(handle)
@@ -296,23 +324,12 @@ fn run_cli_image(path: &PathBuf, fill: bool) -> Result<()> {
 }
 
 /// Streams raw 720x1280 BGRA frames read from standard input to the LCD panel.
-fn run_cli_pipe(pacing_ms: u64) -> Result<()> {
-    println!("Streaming raw 720x1280 BGRA frames from stdin (pacing: {}ms)...", pacing_ms);
-    let mut stdin = io::stdin();
-
-    let handle = streamer::start_stream_worker(
-        move |buf, _stats| {
-            match stdin.read_exact(buf) {
-                Ok(_) => Ok(true),
-                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    info!("End of stdin stream reached.");
-                    Ok(false)
-                }
-                Err(e) => bail!("Stdin read error: {}", e),
-            }
-        },
-        pacing_ms,
-    )?;
-
-    wait_for_stream(handle)
+fn run_cli_pipe(pacing_ms: u64, fps: Option<f64>) -> Result<()> {
+    if io::stdin().is_terminal() {
+        bail!("No input. Pipe raw 720x1280 BGRA frames into this command, for example from ffmpeg");
+    }
+    println!("Streaming raw 720x1280 BGRA frames from stdin (pacing: {pacing_ms}ms)...");
+    let pipe = RawPipe { input: io::stdin(), fps, frames: 0 };
+    let playback = Playback::start(pipe, FRAME_RAW_SIZE, &SystemClock::new());
+    wait_for_stream(streamer::start_stream(playback, pacing_ms, |_| {})?)
 }

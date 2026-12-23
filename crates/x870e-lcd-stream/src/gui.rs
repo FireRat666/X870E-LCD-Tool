@@ -3,15 +3,17 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::{anyhow, Result};
 use eframe::egui::{self, Color32, ComboBox, Pos2, Rect, RichText, Sense, Slider, Stroke, StrokeKind, Vec2};
-use x870e_lcd_core::{HardwareMonitor, LcdDevice, DisplayMode, FRAME_RAW_SIZE, FRAME_WIDTH, FRAME_HEIGHT};
+use x870e_lcd_core::{HardwareMonitor, FRAME_RAW_SIZE, FRAME_WIDTH, FRAME_HEIGHT};
 
+use crate::clock::SystemClock;
 use crate::media::{self, MediaConfig, Rotation, ScaleMode};
+use crate::playback::Taken;
 use crate::renderer::{self, DashboardData, DashboardSection, ThemeColor, TimezoneConfig};
-use crate::streamer::StreamerStats;
+use crate::streamer::{self, FrameSource, StreamerHandle, StreamerStats, DEFAULT_PACING_MS, PACING_WARNING, SAFE_PACING_MS};
 use crate::video::VideoPlayer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,85 @@ struct SharedStreamConfig {
     image_data: Option<Arc<image::DynamicImage>>,
     media_config: MediaConfig,
     dashboard_data: DashboardData,
-    pacing_ms: u64,
+}
+
+/// Time between two drawings of the dashboard
+const DASHBOARD_INTERVAL: Duration = Duration::from_millis(200);
+/// Time between two frames of a video in the preview
+const VIDEO_PREVIEW_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Frames of whatever is selected in the window, for the panel or the preview
+struct SelectedSource {
+    config: Arc<Mutex<SharedStreamConfig>>,
+    video: Arc<Mutex<VideoPlayer>>,
+    /// Mode and kind of media of the last frame
+    shown: Option<(StreamMode, MediaKind)>,
+    /// Image and settings of the last frame, to draw it only once
+    image: Option<(Option<Arc<image::DynamicImage>>, MediaConfig)>,
+    dashboard_drawn: Option<Instant>,
+    pattern_frame: u32,
+    /// Last value of the player's counter of dropped frames
+    video_dropped: Option<u64>,
+}
+
+impl SelectedSource {
+    fn new(config: Arc<Mutex<SharedStreamConfig>>, video: Arc<Mutex<VideoPlayer>>) -> Self {
+        Self { config, video, shown: None, image: None, dashboard_drawn: None, pattern_frame: 0, video_dropped: None }
+    }
+}
+
+impl FrameSource for SelectedSource {
+    fn newest(&mut self, frame: &mut Vec<u8>, stats: &StreamerStats) -> Result<Taken> {
+        let config = self.config.lock().map_err(|_| anyhow!("The window has failed"))?.clone();
+        let switched = self.shown.replace((config.mode, config.media_kind)) != self.shown;
+        if switched {
+            (self.image, self.dashboard_drawn, self.video_dropped) = (None, None, None);
+        }
+        match (config.mode, config.media_kind) {
+            (StreamMode::Dashboard, _) => {
+                if self.dashboard_drawn.is_some_and(|t| t.elapsed() < DASHBOARD_INTERVAL) {
+                    return Ok(Taken::Nothing);
+                }
+                self.dashboard_drawn = Some(Instant::now());
+                renderer::render_dashboard(&config.dashboard_data, frame);
+            }
+            (StreamMode::Pattern, _) => {
+                renderer::render_pattern(&config.selected_pattern, self.pattern_frame, frame);
+                self.pattern_frame = self.pattern_frame.wrapping_add(1);
+            }
+            (StreamMode::Media, MediaKind::Video) => {
+                let mut video = self.video.lock().map_err(|_| anyhow!("The video player has failed"))?;
+                if switched {
+                    video.show_again();
+                }
+                let dropped = video.dropped();
+                let before = self.video_dropped.replace(dropped).unwrap_or(dropped);
+                // The counter starts again with each file and each change of the settings.
+                let new = if dropped < before { dropped } else { dropped - before };
+                stats.dropped.fetch_add(new, Ordering::Relaxed);
+                // A video that ended stays on the screen.
+                return Ok(match video.take(frame)? {
+                    Taken::End => Taken::Nothing,
+                    taken => taken,
+                });
+            }
+            (StreamMode::Media, _) => {
+                let same = self.image.as_ref().is_some_and(|(image, media)| {
+                    *media == config.media_config
+                        && image.as_ref().map(Arc::as_ptr) == config.image_data.as_ref().map(Arc::as_ptr)
+                });
+                if same {
+                    return Ok(Taken::Nothing);
+                }
+                match &config.image_data {
+                    Some(image) => media::process_image_to_bgra(image, &config.media_config, frame),
+                    None => renderer::fill_rect_bgra(frame, 0, 0, FRAME_WIDTH as usize, FRAME_HEIGHT as usize, [0, 0, 0, 0xff]),
+                }
+                self.image = Some((config.image_data, config.media_config));
+            }
+        }
+        Ok(Taken::Frame)
+    }
 }
 
 pub struct StreamGuiApp {
@@ -55,17 +135,23 @@ pub struct StreamGuiApp {
     media_config: MediaConfig,
     source_thumb_tex: Option<egui::TextureHandle>,
 
+    /// Position the user drags the video to
+    seek_to: Option<f32>,
+
     pacing_ms: u64,
+    /// Lets the user select a wait that may tear
+    allow_short_pacing: bool,
 
     // Streaming state
-    is_streaming: bool,
-    frames_sent: u32,
-    current_fps: f32,
+    stream: Option<StreamerHandle>,
+    /// Numbers of the current or the last stream
     stats: StreamerStats,
+    /// The last frame that was sent
     active_frame: Arc<Mutex<Vec<u8>>>,
-    stream_thread: Option<thread::JoinHandle<()>>,
 
     // Preview
+    preview_source: SelectedSource,
+    preview_frame: Vec<u8>,
     preview_texture: Option<egui::TextureHandle>,
     hw_mon: HardwareMonitor,
     last_hw_update: Instant,
@@ -111,8 +197,8 @@ impl StreamGuiApp {
             image_data: None,
             media_config: MediaConfig::default(),
             dashboard_data: data.clone(),
-            pacing_ms: 250,
         }));
+        let video_player = Arc::new(Mutex::new(VideoPlayer::new(&SystemClock::new())));
 
         Self {
             mode: StreamMode::Dashboard,
@@ -122,16 +208,17 @@ impl StreamGuiApp {
             media_path: None,
             media_kind: MediaKind::None,
             image_data: None,
-            video_player: Arc::new(Mutex::new(VideoPlayer::new())),
+            video_player: video_player.clone(),
             media_config: MediaConfig::default(),
             source_thumb_tex: None,
-            pacing_ms: 250,
-            is_streaming: false,
-            frames_sent: 0,
-            current_fps: 0.0,
-            stats: StreamerStats::new(),
+            seek_to: None,
+            pacing_ms: DEFAULT_PACING_MS,
+            allow_short_pacing: false,
+            stream: None,
+            stats: StreamerStats::new(DEFAULT_PACING_MS),
             active_frame: Arc::new(Mutex::new(initial_buf)),
-            stream_thread: None,
+            preview_source: SelectedSource::new(shared_config.clone(), video_player),
+            preview_frame: vec![0u8; FRAME_RAW_SIZE],
             preview_texture: None,
             hw_mon,
             last_hw_update: Instant::now(),
@@ -180,36 +267,25 @@ impl StreamGuiApp {
         }
     }
 
-    /// Generates the next BGRA8888 frame according to current mode and media settings.
-    fn generate_current_frame(&mut self, buffer: &mut [u8]) {
-        match self.mode {
-            StreamMode::Dashboard => {
-                self.update_telemetry();
-                renderer::render_dashboard(&self.dashboard_data, buffer);
-            }
-            StreamMode::Pattern => {
-                renderer::render_pattern(&self.selected_pattern, self.frames_sent, buffer);
-            }
-            StreamMode::Media => {
-                match self.media_kind {
-                    MediaKind::Image => {
-                        if let Some(ref img) = self.image_data {
-                            media::process_image_to_bgra(img, &self.media_config, buffer);
-                        } else {
-                            renderer::fill_rect_bgra(buffer, 0, 0, FRAME_WIDTH as usize, FRAME_HEIGHT as usize, [0, 0, 0, 0xff]);
-                        }
-                    }
-                    MediaKind::Video => {
-                        if let Ok(mut player) = self.video_player.lock() {
-                            let _ = player.read_frame(buffer);
-                        }
-                    }
-                    MediaKind::None => {
-                        renderer::fill_rect_bgra(buffer, 0, 0, FRAME_WIDTH as usize, FRAME_HEIGHT as usize, [0, 0, 0, 0xff]);
-                    }
-                }
-            }
+    /// Passes what is selected in the window to the stream and the preview.
+    fn sync_config(&self) {
+        if let Ok(mut cfg) = self.shared_config.lock() {
+            *cfg = SharedStreamConfig {
+                mode: self.mode,
+                selected_pattern: self.selected_pattern.clone(),
+                media_kind: self.media_kind,
+                image_data: self.image_data.clone(),
+                media_config: self.media_config.clone(),
+                dashboard_data: self.dashboard_data.clone(),
+            };
         }
+        if let Ok(mut player) = self.video_player.lock() {
+            player.set_visible(self.shows_video());
+        }
+    }
+
+    fn shows_video(&self) -> bool {
+        self.mode == StreamMode::Media && self.media_kind == MediaKind::Video
     }
 
     /// Loads an image or video media file and configures decoder / preview textures.
@@ -233,11 +309,10 @@ impl StreamGuiApp {
             self.source_thumb_tex = None;
             self.media_path = Some(path);
             self.status_message = "Video loaded successfully".to_string();
-            self.last_preview_time = Instant::now().checked_sub(Duration::from_millis(self.pacing_ms)).unwrap_or_else(Instant::now);
         } else {
             // Stop any playing video
             if let Ok(mut player) = self.video_player.lock() {
-                player.stop();
+                player.close();
             }
 
             match image::open(&path) {
@@ -254,7 +329,6 @@ impl StreamGuiApp {
                     self.media_kind = MediaKind::Image;
                     self.media_path = Some(path);
                     self.status_message = "Image loaded successfully".to_string();
-                    self.last_preview_time = Instant::now().checked_sub(Duration::from_millis(33)).unwrap_or_else(Instant::now);
                 }
                 Err(e) => {
                     self.status_message = format!("Image Load Error: {}", e);
@@ -267,13 +341,35 @@ impl StreamGuiApp {
     fn sync_video_config(&mut self) {
         if self.media_kind == MediaKind::Video {
             if let Ok(mut player) = self.video_player.lock() {
-                let _ = player.set_config(self.media_config.clone());
+                if let Err(e) = player.set_config(self.media_config.clone()) {
+                    self.status_message = format!("Video Error: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Shows the position in the video and lets the user change it.
+    fn position_slider(&mut self, ui: &mut egui::Ui) {
+        let Some((position, duration)) = self.video_player.lock().ok().and_then(|player| player.position()) else {
+            return;
+        };
+        let mut seconds = self.seek_to.unwrap_or(position.as_secs_f32());
+        let slider = Slider::new(&mut seconds, 0.0..=duration.as_secs_f32()).fixed_decimals(1).suffix(" s").text("Position");
+        let response = ui.add(slider);
+        if response.dragged() {
+            self.seek_to = Some(seconds);
+        } else if response.drag_stopped() || response.changed() {
+            // Each seek starts ffmpeg again, so only once.
+            self.seek_to = None;
+            if let Ok(mut player) = self.video_player.lock() {
+                player.seek(Duration::from_secs_f32(seconds.max(0.0)));
             }
         }
     }
 
     /// Converts a BGRA8888 buffer to RGBA8888 and updates the egui preview texture.
-    fn update_preview_texture(&mut self, ctx: &egui::Context, bgra: &[u8]) {
+    fn update_preview_texture(&mut self, ctx: &egui::Context) {
+        let bgra = &self.preview_frame;
         let mut rgba = vec![0u8; FRAME_RAW_SIZE];
         for i in (0..FRAME_RAW_SIZE).step_by(4) {
             rgba[i] = bgra[i + 2];     // R
@@ -296,217 +392,73 @@ impl StreamGuiApp {
 
     /// Connects to the LCD panel and starts background frame streaming.
     fn start_streaming(&mut self) {
-        if self.is_streaming {
-            return;
-        }
-
-        let device = match LcdDevice::open() {
-            Ok(d) => d,
-            Err(e) => {
-                self.status_message = format!("Device Error: {}", e);
-                return;
-            }
-        };
-
-        if let Err(e) = device.enter_frame_stream() {
-            self.status_message = format!("Failed to set stream mode: {}", e);
-            return;
-        }
-
-        self.stats = StreamerStats::new();
-        self.stats.running.store(true, Ordering::SeqCst);
-        self.is_streaming = true;
-        self.status_message = "Live Streaming Active (Starting...)".to_string();
-
-        if let Ok(mut cfg) = self.shared_config.lock() {
-            cfg.mode = self.mode;
-            cfg.selected_pattern = self.selected_pattern.clone();
-            cfg.media_kind = self.media_kind;
-            cfg.image_data = self.image_data.clone();
-            cfg.media_config = self.media_config.clone();
-            cfg.dashboard_data = self.dashboard_data.clone();
-            cfg.pacing_ms = self.pacing_ms;
-        }
-
+        self.sync_config();
         self.new_frame_available.store(false, Ordering::SeqCst);
-
-        let stats = self.stats.clone();
-        let frame_shared = self.active_frame.clone();
-        let shared_config = self.shared_config.clone();
-        let video_player = self.video_player.clone();
+        let source = SelectedSource::new(self.shared_config.clone(), self.video_player.clone());
+        let active_frame = self.active_frame.clone();
         let new_frame_available = self.new_frame_available.clone();
-
-        let handle = thread::spawn(move || {
-            let mut local_buf = vec![0u8; FRAME_RAW_SIZE];
-            let mut frame_count: u32 = 0;
-
-            while stats.running.load(Ordering::SeqCst) {
-                let start = Instant::now();
-
-                // 1. Snapshot current streaming configuration
-                let (mode, media_kind, img_opt, media_cfg, pattern, d_data, pacing) = {
-                    if let Ok(cfg) = shared_config.lock() {
-                        (
-                            cfg.mode,
-                            cfg.media_kind,
-                            cfg.image_data.clone(),
-                            cfg.media_config.clone(),
-                            cfg.selected_pattern.clone(),
-                            cfg.dashboard_data.clone(),
-                            cfg.pacing_ms,
-                        )
-                    } else {
-                        break;
-                    }
-                };
-
-                // 2. Generate frame for LCD screen
-                match mode {
-                    StreamMode::Dashboard => {
-                        renderer::render_dashboard(&d_data, &mut local_buf);
-                    }
-                    StreamMode::Pattern => {
-                        renderer::render_pattern(&pattern, frame_count, &mut local_buf);
-                    }
-                    StreamMode::Media => {
-                        match media_kind {
-                            MediaKind::Image => {
-                                if let Some(ref img) = img_opt {
-                                    media::process_image_to_bgra(img, &media_cfg, &mut local_buf);
-                                } else {
-                                    renderer::fill_rect_bgra(&mut local_buf, 0, 0, FRAME_WIDTH as usize, FRAME_HEIGHT as usize, [0, 0, 0, 0xff]);
-                                }
-                            }
-                            MediaKind::Video => {
-                                if let Ok(mut player) = video_player.lock() {
-                                    let _ = player.read_frame(&mut local_buf);
-                                }
-                            }
-                            MediaKind::None => {
-                                renderer::fill_rect_bgra(&mut local_buf, 0, 0, FRAME_WIDTH as usize, FRAME_HEIGHT as usize, [0, 0, 0, 0xff]);
-                            }
-                        }
-                    }
-                }
-
-                // 3. Send frame over USB bulk transfer
-                if let Err(e) = device.send_stream_frame(&local_buf) {
-                    tracing::error!("Stream error: {}", e);
-                    break;
-                }
-
-                // 4. Update preview buffer with the exact frame that was sent to the screen
-                if let Ok(mut guard) = frame_shared.lock() {
-                    guard.copy_from_slice(&local_buf);
-                }
-                new_frame_available.store(true, Ordering::Release);
-
-                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                frame_count = frame_count.wrapping_add(1);
-
-                // 5. Inter-frame pacing delay
-                if pacing > 0 {
-                    thread::sleep(Duration::from_millis(pacing));
-                }
-
-                // Update FPS metrics
-                let frame_duration = start.elapsed().as_secs_f32();
-                let instant_fps = if frame_duration > 0.0 { 1.0 / frame_duration } else { 0.0 };
-                if let Ok(mut lock) = stats.current_fps.lock() {
-                    *lock = if *lock == 0.0 {
-                        instant_fps
-                    } else {
-                        *lock * 0.7 + instant_fps * 0.3
-                    };
-                }
+        let started = streamer::start_stream(source, self.pacing_ms, move |frame| {
+            if let Ok(mut guard) = active_frame.lock() {
+                guard.copy_from_slice(frame);
             }
-
-            let _ = device.set_mode(DisplayMode::DefaultWallpaper(0));
-            stats.running.store(false, Ordering::SeqCst);
+            new_frame_available.store(true, Ordering::Release);
         });
-
-        self.stream_thread = Some(handle);
+        match started {
+            Ok(stream) => {
+                self.stats = stream.stats().clone();
+                self.stream = Some(stream);
+            }
+            Err(e) => self.status_message = format!("Device Error: {e:#}"),
+        }
     }
 
-    /// Stops active background frame streaming and joins the streaming thread.
-    fn stop_streaming(&mut self) {
-        if !self.is_streaming {
-            return;
-        }
-
-        self.stats.running.store(false, Ordering::SeqCst);
-        if let Some(handle) = self.stream_thread.take() {
-            let _ = handle.join();
-        }
-
-        self.is_streaming = false;
-        self.status_message = "Streaming stopped (Panel reverted to default wallpaper)".to_string();
+    /// Stops streaming and gives the preview back to the window.
+    fn stop_streaming(&mut self, message: String) {
+        self.stream = None;
+        self.preview_source = SelectedSource::new(self.shared_config.clone(), self.video_player.clone());
+        self.status_message = message;
     }
 }
 
 impl eframe::App for StreamGuiApp {
     /// Renders the GUI interface and processes egui events for each frame.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Dynamic repaint based on media/pacing
-        let repaint_ms = if self.pacing_ms > 0 { self.pacing_ms.min(100) } else { 50 };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        let repaint = if self.shows_video() { VIDEO_PREVIEW_INTERVAL } else { Duration::from_millis(100) };
+        ctx.request_repaint_after(repaint);
 
-        if self.is_streaming {
-            self.frames_sent = self.stats.frames_sent.load(Ordering::Relaxed);
-            self.current_fps = self.stats.get_fps();
-            if !self.stats.running.load(Ordering::SeqCst) {
-                self.is_streaming = false;
-                self.status_message = "Stream stopped or disconnected".to_string();
-            } else if self.current_fps > 0.0 {
-                self.status_message = format!("Live Streaming Active ({:.1} FPS)", self.current_fps);
+        self.update_telemetry();
+        self.stats.pacing_ms.store(self.pacing_ms, Ordering::Relaxed);
+        self.dashboard_data.pacing_ms = self.pacing_ms;
+        self.dashboard_data.fps = if self.stream.is_some() { self.stats.fps() } else { 0.0 };
+        self.sync_config();
+
+        if self.stream.is_some() {
+            if !self.stats.is_running() {
+                let message = self.stats.error().map_or("Stream stopped".to_string(), |e| format!("Stream stopped: {e}"));
+                self.stop_streaming(message);
             } else {
-                self.status_message = "Live Streaming Active (Starting...)".to_string();
-            }
-
-            self.update_telemetry();
-            self.dashboard_data.fps = self.current_fps;
-            self.dashboard_data.pacing_ms = self.pacing_ms;
-
-            // Synchronize current GUI state to the streaming worker
-            if let Ok(mut cfg) = self.shared_config.lock() {
-                cfg.mode = self.mode;
-                cfg.selected_pattern = self.selected_pattern.clone();
-                cfg.media_kind = self.media_kind;
-                cfg.image_data = self.image_data.clone();
-                cfg.media_config = self.media_config.clone();
-                cfg.dashboard_data = self.dashboard_data.clone();
-                cfg.pacing_ms = self.pacing_ms;
+                self.status_message = "Live Streaming Active".to_string();
             }
 
             // Lockstep preview update: only update preview texture when worker transmits a new frame
             if self.new_frame_available.swap(false, Ordering::AcqRel) {
-                let mut local_buf = vec![0u8; FRAME_RAW_SIZE];
-                let has_frame = if let Ok(guard) = self.active_frame.lock() {
-                    local_buf.copy_from_slice(&guard);
-                    true
-                } else {
-                    false
-                };
-                if has_frame {
-                    self.update_preview_texture(ctx, &local_buf);
+                if let Ok(guard) = self.active_frame.lock() {
+                    self.preview_frame.copy_from_slice(&guard);
                 }
+                self.update_preview_texture(ctx);
             }
         } else {
-            self.update_telemetry();
-            self.dashboard_data.fps = 0.0;
-            self.dashboard_data.pacing_ms = self.pacing_ms;
-
-            // When idle/previewing: throttle frame generation strictly according to pacing_ms
-            let should_advance = self.last_preview_time.elapsed() >= Duration::from_millis(self.pacing_ms.max(16));
-
-            if should_advance {
-                let mut local_buf = vec![0u8; FRAME_RAW_SIZE];
-                self.generate_current_frame(&mut local_buf);
-                if let Ok(mut guard) = self.active_frame.lock() {
-                    guard.copy_from_slice(&local_buf);
+            let interval = if self.shows_video() { VIDEO_PREVIEW_INTERVAL } else { Duration::from_millis(self.pacing_ms) };
+            if self.last_preview_time.elapsed() >= interval {
+                // The numbers of the preview are of no interest.
+                match self.preview_source.newest(&mut self.preview_frame, &StreamerStats::new(0)) {
+                    Ok(Taken::Frame) => {
+                        self.update_preview_texture(ctx);
+                        self.last_preview_time = Instant::now();
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.status_message = format!("Preview Error: {e:#}"),
                 }
-                self.update_preview_texture(ctx, &local_buf);
-                self.last_preview_time = Instant::now();
             }
         }
 
@@ -517,10 +469,10 @@ impl eframe::App for StreamGuiApp {
                 ui.heading(RichText::new("ROG X870E LCD Live Streamer").color(Color32::from_rgb(255, 60, 60)).strong());
                 ui.separator();
 
-                if self.is_streaming {
+                if self.stream.is_some() {
                     ui.label(RichText::new("● STREAMING").color(Color32::GREEN).strong());
                     if ui.button(RichText::new("⏹ Stop Streaming").color(Color32::WHITE)).clicked() {
-                        self.stop_streaming();
+                        self.stop_streaming("Streaming stopped (Panel reverted to default wallpaper)".to_string());
                     }
                 } else {
                     ui.label(RichText::new("○ IDLE").color(Color32::GRAY));
@@ -530,10 +482,14 @@ impl eframe::App for StreamGuiApp {
                 }
 
                 ui.separator();
-                ui.label(format!("Frames: {} ({:.1} FPS)", self.frames_sent, self.current_fps));
-                ui.separator();
                 ui.label(&self.status_message);
             });
+            if self.stream.is_some() {
+                ui.label(self.stats.summary()).on_hover_text(
+                    "Dropped: frames of the video that the panel is too slow for. They are left out so that the \
+                     video keeps its speed.\nUnchanged: not sent, because the panel already shows the same picture.",
+                );
+            }
             ui.add_space(6.0);
         });
 
@@ -809,23 +765,19 @@ impl eframe::App for StreamGuiApp {
                                 ui.separator();
                                 ui.label(RichText::new("Video Playback").strong());
                                 ui.horizontal(|ui| {
-                                    let mut is_playing = true;
-                                    if let Ok(player) = self.video_player.lock() {
-                                        is_playing = player.is_playing;
-                                    }
+                                    let is_playing = self.video_player.lock().is_ok_and(|player| player.is_playing());
 
                                     let play_btn_text = if is_playing { "⏸ Pause Video" } else { "▶ Play Video" };
                                     if ui.button(play_btn_text).clicked() {
                                         if let Ok(mut player) = self.video_player.lock() {
-                                            player.is_playing = !player.is_playing;
+                                            player.set_playing(!is_playing);
                                         }
                                     }
 
                                     if ui.button("⏮ Restart Video").clicked() {
-                                        if let Some(ref path) = self.media_path.clone() {
-                                            if let Ok(mut player) = self.video_player.lock() {
-                                                let _ = player.load(path, self.media_config.clone());
-                                            }
+                                        if let Ok(mut player) = self.video_player.lock() {
+                                            player.seek(Duration::ZERO);
+                                            player.set_playing(true);
                                         }
                                     }
 
@@ -833,6 +785,7 @@ impl eframe::App for StreamGuiApp {
                                         config_changed = true;
                                     }
                                 });
+                                self.position_slider(ui);
                             }
                         });
 
@@ -880,11 +833,6 @@ impl eframe::App for StreamGuiApp {
 
                         if config_changed {
                             self.sync_video_config();
-                            if !self.is_streaming && self.media_kind == MediaKind::Image {
-                                let mut local_buf = vec![0u8; FRAME_RAW_SIZE];
-                                self.generate_current_frame(&mut local_buf);
-                                self.update_preview_texture(ctx, &local_buf);
-                            }
                         }
                     }
 
@@ -905,8 +853,18 @@ impl eframe::App for StreamGuiApp {
 
                 ui.separator();
                 ui.heading("Hardware Pacing");
-                ui.add(Slider::new(&mut self.pacing_ms, 10..=1000).text("ms inter-frame delay"));
-                ui.label(RichText::new("200ms–250ms guarantees tear-free DMA2D blits. Lower values speed up framerate.").small().color(Color32::GRAY));
+                let shortest = if self.allow_short_pacing { 0 } else { SAFE_PACING_MS };
+                ui.add(Slider::new(&mut self.pacing_ms, shortest..=1000).text("ms wait after each frame"));
+                if ui.checkbox(&mut self.allow_short_pacing, "Allow less than 200 ms (may tear)").changed()
+                    && !self.allow_short_pacing
+                {
+                    self.pacing_ms = self.pacing_ms.max(SAFE_PACING_MS);
+                }
+                if self.pacing_ms < SAFE_PACING_MS {
+                    ui.label(RichText::new(PACING_WARNING).small().color(Color32::from_rgb(255, 180, 60)));
+                } else {
+                    ui.label(RichText::new("200 to 250 ms do not tear with the patched firmware.").small().color(Color32::GRAY));
+                }
             });
 
         // Center Preview Panel
