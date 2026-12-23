@@ -89,6 +89,17 @@ pub fn slot_texts(
     texts
 }
 
+/// The layouts of the preview and the assets that can be extracted are the Extreme's.
+fn other_model_note(model: Option<LcdModel>) -> Option<&'static str> {
+    match model? {
+        LcdModel::Extreme => None,
+        LcdModel::Glacial => Some(
+            "The preview is made after the panel of the X870E Extreme, and so are extracted assets. The \
+             wallpapers, animations, themes and fonts of your Glacial can look different.",
+        ),
+    }
+}
+
 /// The hottest temperature, if it has reached the limit.
 pub fn overheat(sensors: &TelemetrySnapshot, limit: Option<u32>) -> Option<f32> {
     let hottest = [sensors.cpu_temp_c, sensors.gpu_temp_c].into_iter().flatten().reduce(f32::max)?;
@@ -121,6 +132,8 @@ struct PreviewKey {
 pub struct App {
     pub demo: bool,
     pub connection: Connection,
+    /// The last panel that was connected
+    model: Option<LcdModel>,
     commands: Sender<Command>,
     pub events: Events,
     event_rx: Receiver<Event>,
@@ -194,11 +207,12 @@ struct Screenshots {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool, screenshots: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, demo: Option<LcdModel>, screenshots: Option<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
         style::apply(ctx);
         let (events, event_rx) = Events::new(ctx);
         let commands = worker::start_device(events.clone(), demo);
+        let demo = demo.is_some();
         let live_flag = Arc::new(AtomicBool::new(false));
         worker::start_sensors(events.clone(), live_flag.clone(), demo);
         let (preview_tx, preview_rx) = worker::start_preview(ctx.clone());
@@ -206,6 +220,7 @@ impl App {
         let mut app = Self {
             demo,
             connection: Connection::Connecting,
+            model: None,
             commands,
             events,
             event_rx,
@@ -292,6 +307,13 @@ impl App {
             Connection::Connected(_) => None,
             Connection::Connecting => Some("Connecting to the panel..."),
             Connection::Disconnected(_) => Some("The panel is not connected: press Reconnect at the top"),
+        }
+    }
+
+    /// Says that the factory pictures of the preview are not those of this panel.
+    pub fn other_model_note(&self, ui: &mut egui::Ui) {
+        if let Some(text) = other_model_note(self.model) {
+            style::note(ui, text, style::AMBER);
         }
     }
 
@@ -472,7 +494,10 @@ impl App {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                Event::Connected(model) => self.connection = Connection::Connected(model),
+                Event::Connected(model) => {
+                    self.connection = Connection::Connected(model);
+                    self.model = Some(model);
+                }
                 Event::Disconnected(error) => {
                     self.connection = Connection::Disconnected(error);
                     self.on_panel = None;
@@ -584,7 +609,9 @@ impl App {
                 ui.heading(title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (text, color) = match self.connection {
-                        Connection::Connected(_) if self.demo => ("Demo, no panel".to_string(), style::AMBER),
+                        Connection::Connected(model) if self.demo => {
+                            (format!("Demo, no panel ({})", model.display_name()), style::AMBER)
+                        },
                         Connection::Connected(model) => {
                             (format!("Connected ({})", model.display_name()), style::GREEN)
                         },
@@ -671,8 +698,12 @@ impl App {
         } else {
             style::note(ui, "Preview only: press Show on panel to send it", style::AMBER);
         }
+        if !matches!(self.view, View::Slot(_) | View::Off) {
+            self.other_model_note(ui);
+        }
         let source = match &self.skin.pack {
             Some(name) => format!("Assets: {name}"),
+            None if other_model_note(self.model).is_some() => "Assets: built in (free)".to_string(),
             None => "Assets: built in (free). Extract the panel's own in the Assets tab.".to_string(),
         };
         style::hint(ui, source);
@@ -848,6 +879,13 @@ mod tests {
         let copied = tab;
         assert_eq!(copied, Tab::Display);
         assert_eq!(format!("{tab:?}"), "Display");
+    }
+
+    #[test]
+    fn only_a_glacial_gets_the_note_about_the_assets() {
+        assert_eq!(other_model_note(None), None);
+        assert_eq!(other_model_note(Some(LcdModel::Extreme)), None);
+        assert!(other_model_note(Some(LcdModel::Glacial)).unwrap().contains("X870E Extreme"));
     }
 
     #[test]

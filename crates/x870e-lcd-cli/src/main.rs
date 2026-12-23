@@ -101,7 +101,7 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// Extract, list and check asset packs (images, fonts, animations). Does not use the panel
+    /// Extract, list and check asset packs (images, fonts, animations) of the X870E Extreme. Does not use the panel
     Assets {
         #[command(subcommand)]
         command: AssetCommands,
@@ -480,6 +480,7 @@ fn run_assets(command: AssetCommands) -> Result<()> {
                      in the panel's separate preload image (--preload)."
                 );
             }
+            println!("  They are the X870E Extreme's: the panel of a Glacial can look different.");
             println!("  These assets belong to ASUS: keep the pack to yourself.");
         }
 

@@ -143,7 +143,11 @@ wallpapers itself, so the preview can only show them if you have them in an asse
 - **Assets**: extract an asset pack from your firmware file, select a pack and see what it
   provides.
 
-`x870e-lcd-gui --demo` runs without the panel, with made-up sensor values.
+The preview is made after the panel of the X870E Extreme. With a Glacial it is only a rough guide, and
+the window says so.
+
+`x870e-lcd-gui --demo` runs without the panel, with made-up sensor values. `--glacial` makes it act like
+a Glacial.
 
 ---
 

@@ -220,6 +220,7 @@ impl App {
     pub fn images_tab(&mut self, ui: &mut Ui) {
         let blocked = self.blocked();
         section(ui, "Factory wallpapers", |ui| {
+            self.other_model_note(ui);
             ui.horizontal_wrapped(|ui| {
                 for n in 0..=5 {
                     let name = roles::wallpaper(n);
@@ -382,6 +383,7 @@ impl App {
 
     pub fn assets_tab(&mut self, ui: &mut Ui) {
         section(ui, "Asset pack", |ui| {
+            self.other_model_note(ui);
             hint(ui, "Fonts, images and animations for the preview and for the dashboard of x870e-lcd-stream. \
                       They do not change the panel itself.");
             ui.add_space(4.0);
@@ -443,7 +445,7 @@ impl App {
                     self.events.run(|| pick("Firmware", "bin", WindowEvent::FirmwarePicked));
                 });
             });
-            hint(ui, "For example ALDR4-S7R7-0109.bin (8 MB). It has the panel's fonts and icons, but no videos \
+            hint(ui, "The X870E Extreme's, for example ALDR4-S7R7-0109.bin (8 MB). It has the panel's fonts and icons, but no videos \
                       or wallpapers.");
             row(ui, "Preload image", |ui| {
                 file_choice(ui, self.preload_path.as_deref(), || {

@@ -90,13 +90,13 @@ impl Events {
     }
 }
 
-/// Starts the thread that owns the panel. In demo mode it accepts all commands and never
-/// opens a device.
-pub fn start_device(events: Events, demo: bool) -> Sender<Command> {
+/// Starts the thread that owns the panel. In demo mode it plays the given model, accepts all
+/// commands and never opens a device.
+pub fn start_device(events: Events, demo: Option<LcdModel>) -> Sender<Command> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        if demo {
-            run_demo(&rx, &events);
+        if let Some(model) = demo {
+            run_demo(model, &rx, &events);
         } else {
             run_device(&rx, &events);
         }
@@ -105,10 +105,10 @@ pub fn start_device(events: Events, demo: bool) -> Sender<Command> {
 }
 
 /// Stands in for the panel. This function must stay free of any use of `LcdDevice`.
-fn run_demo(rx: &Receiver<Command>, events: &Events) {
+fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
     for command in rx {
         match command {
-            Command::Connect => events.send(Event::Connected(LcdModel::Extreme)),
+            Command::Connect => events.send(Event::Connected(model)),
             Command::Upload(upload) => {
                 events.send(Event::Progress(format!("Uploading to slot {} (demo)...", upload.slot)));
                 std::thread::sleep(Duration::from_secs(1));
@@ -306,4 +306,19 @@ pub fn load_image(path: &std::path::Path, slot: u8) -> WindowEvent {
 
 pub fn color_image(image: &RgbImage) -> egui::ColorImage {
     egui::ColorImage::from_rgb([image.width() as usize, image.height() as usize], image.as_raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_reports_the_chosen_model() {
+        for model in [LcdModel::Extreme, LcdModel::Glacial] {
+            let (events, rx) = Events::new(&egui::Context::default());
+            let commands = start_device(events, Some(model));
+            commands.send(Command::Connect).unwrap();
+            assert!(matches!(rx.recv(), Ok(Event::Connected(found)) if found == model));
+        }
+    }
 }

@@ -13,6 +13,9 @@ A pack changes what this tool draws. It does not change the panel's own firmware
 
 ## Extracting a pack
 
+Only the files of the X870E Extreme are known. The assets of the X870E Glacial can be different,
+and the GUI says so when a Glacial is connected.
+
 ```bash
 x870e-lcd assets extract ALDR4-S7R7-0109.bin
 x870e-lcd assets list
