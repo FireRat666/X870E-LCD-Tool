@@ -42,8 +42,11 @@ impl App {
                 if response.drag_stopped() || response.changed() && !response.dragged() {
                     self.send_brightness();
                 }
+            });
+            row(ui, "Brightness presets", |ui| {
                 for percent in [25, 50, 75, 100] {
-                    if ui.add_enabled(blocked.is_none(), egui::Button::new(format!("{percent}%"))).clicked() {
+                    let preset = egui::Button::new(format!("{percent}%")).selected(self.brightness == percent);
+                    if ui.add_enabled(blocked.is_none(), preset).clicked() {
                         self.brightness = percent;
                         self.send_brightness();
                     }
