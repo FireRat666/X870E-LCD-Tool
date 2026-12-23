@@ -55,6 +55,8 @@ pub enum Feature {
     Streaming,
     /// Reading the preload image
     FlashBackup,
+    /// Uploaded animations
+    Animations,
 }
 
 impl std::fmt::Display for Feature {
@@ -62,6 +64,7 @@ impl std::fmt::Display for Feature {
         f.write_str(match self {
             Self::Streaming => "Streaming",
             Self::FlashBackup => "The backup of the preload image",
+            Self::Animations => "Playing your own animations",
         })
     }
 }
@@ -169,6 +172,11 @@ impl LcdDevice {
     /// Returns the detected motherboard LCD model.
     pub fn model(&self) -> LcdModel {
         self.model
+    }
+
+    /// Refuses a feature that this panel cannot have, for a device that is already open.
+    pub fn require(&self, feature: Feature) -> Result<(), LcdError> {
+        check_feature(self.model, feature)
     }
 
     /// Discovers and opens both the HID control channel and Bulk USB channel.
@@ -510,8 +518,8 @@ mod tests {
     }
 
     #[test]
-    fn the_glacial_has_no_streaming_and_no_backup() {
-        for feature in [Feature::Streaming, Feature::FlashBackup] {
+    fn the_glacial_has_only_what_asus_provides() {
+        for feature in [Feature::Streaming, Feature::FlashBackup, Feature::Animations] {
             assert!(check_feature(LcdModel::Extreme, feature).is_ok());
             assert!(check_feature(LcdModel::Glacial, feature).is_err());
         }

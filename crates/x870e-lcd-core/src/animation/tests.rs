@@ -1,0 +1,188 @@
+use super::*;
+use crate::animation_file::tests::{avi, jpeg};
+use crate::animation_model::PanelModel;
+
+fn go(_: Step) -> bool {
+    true
+}
+
+fn commands(model: &PanelModel, first: u8) -> Vec<Vec<u8>> {
+    model.commands.iter().filter(|c| c[0] == first).cloned().collect()
+}
+
+const LOOK: (HwLayout, u8) = (HwLayout::Triple, 2);
+
+#[test]
+fn packets_are_as_documented() {
+    let bytes = |p: Report| p[..9].to_vec();
+    assert_eq!(bytes(packet_capabilities()), [0xec, 0x7c, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes(packet_state()), [0xec, 0x7c, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes(packet_background(Some(Slot::jpeg(31)), true)), [0xec, 0x7c, 2, 1, 1, 1, 31, 0, 0]);
+    assert_eq!(bytes(packet_background(None, false)), [0xec, 0x7c, 2, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes(packet_power(Some(3), Some(4), true)), [0xec, 0x7c, 3, 1, 1, 3, 1, 4, 0]);
+    assert_eq!(bytes(packet_power(None, Some(4), false)), [0xec, 0x7c, 3, 0, 0, 0, 1, 4, 0]);
+    assert_eq!(bytes(packet_show(7)), [0xec, 0x51, 0x14, 1, 7, 0, 0, 0, 0]);
+}
+
+#[test]
+fn the_state_is_read() {
+    let mut r = [0; 65];
+    r[..4].copy_from_slice(&[0xec, 0x7c, 0, 1]);
+    r[4..12].copy_from_slice(&[4, 0, 9, 0x17, 0xff, 2, 0, 0]);
+    r[12..16].copy_from_slice(&1_000_000u32.to_le_bytes());
+    r[32..40].copy_from_slice(&[1, 1, 5, 0, 0, 1, 7, 1]);
+    let state = State::parse(&r);
+    assert_eq!((state.load, state.slot), (LoadState::Failed, Slot::avi(9)));
+    let choice = Choice { background: Some(Slot::jpeg(5)), running: None, standby: Some(7) };
+    assert_eq!((state.choice, state.blocked), (choice, true));
+    assert_eq!(
+        state.to_string(),
+        "animation slot 9 cannot be shown: the panel's decoder cannot take a frame (frame 2: the JPEG's colours are not 4:2:0)"
+    );
+}
+
+#[test]
+fn stock_firmware_is_recognised_and_gets_nothing_else() {
+    let mut model = PanelModel::new(|m| m.custom = false);
+    let error = Animations::connect(&mut model).err().unwrap();
+    assert!(matches!(error, AnimationError::Stock));
+    assert!(error.to_string().contains("ANIM=1"));
+    assert_eq!(model.commands, [[0x7c]]);
+}
+
+#[test]
+fn a_file_is_uploaded_shown_and_saved() {
+    let mut model = PanelModel::new(|_| {});
+    let mut panel = Animations::connect(&mut model).unwrap();
+    assert_eq!(panel.capabilities.limits(), Limits::default());
+    let free = panel.storage().unwrap().next_free(FileKind::Avi).unwrap();
+    assert_eq!(free, Slot::avi(0));
+    let mut steps = Vec::new();
+    panel.upload(free, &avi(), &mut |s| { steps.push(s); true }).unwrap();
+    assert!(matches!(steps.last(), Some(Step::Uploading { done, total }) if done == total));
+    assert_eq!(panel.storage().unwrap().next_free(FileKind::Avi), Some(Slot::avi(1)));
+    let state = panel.show(0, &mut go).unwrap();
+    assert_eq!((state.load, state.frames), (LoadState::Ready, 3));
+    panel.set_background(free, LOOK, false, &mut go).unwrap();
+    assert_eq!(panel.state().unwrap().choice.background, Some(free));
+    assert_eq!(model.saved, None);
+    let mut panel = Animations::connect(&mut model).unwrap();
+    panel.set_background(free, LOOK, true, &mut go).unwrap();
+    panel.set_power(Some(0), None, true, &mut go).unwrap();
+    assert_eq!(model.saved, Some([1, 0, 0, 1, 0, 0, 0]));
+    assert!(model.file(free).as_ref().unwrap().starts_with(&avi()));
+}
+
+#[test]
+fn a_picture_can_be_the_background() {
+    let mut model = PanelModel::new(|_| {});
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let slot = Slot::jpeg(4);
+    panel.upload(slot, &jpeg(5), &mut go).unwrap();
+    // The stored file still ends with the end marker, or the panel would refuse it.
+    panel.set_background(slot, LOOK, true, &mut go).unwrap();
+    assert_eq!(model.saved, Some([1, 1, 4, 0, 0, 0, 0]));
+}
+
+#[test]
+fn a_bad_file_is_refused_before_anything_is_sent() {
+    let mut model = PanelModel::new(|_| {});
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let mut cut = avi();
+    cut.truncate(5000);
+    let error = panel.upload(Slot::avi(0), &cut, &mut go).unwrap_err();
+    assert_eq!(error.to_string(), "The file cannot be used: the end of the file is missing");
+    assert!(matches!(panel.upload(Slot::jpeg(0), &avi(), &mut go), Err(AnimationError::File(_))));
+    assert!(matches!(panel.upload(Slot::avi(32), &avi(), &mut go), Err(AnimationError::InvalidSlot(32))));
+    assert_eq!(model.commands, [[0x7c]]);
+}
+
+#[test]
+fn what_the_panel_refuses_is_never_saved() {
+    let mut bad = avi();
+    let frame = animation_file::frame_ranges(&bad)[1].clone();
+    bad[frame.end - 1] = 0;
+    let cases: [(Option<Vec<u8>>, &str); 4] = [
+        (None, "no file"),
+        (Some(avi()[..9000].to_vec()), "cut off"),
+        (Some(bad), "frame 1"),
+        (Some(vec![0; 14_000_000]), "larger"),
+    ];
+    for (file, words) in cases {
+        let mut model = PanelModel::new(|m| m.choice = [1, 1, 9, 0, 0, 0, 0]);
+        *model.file(Slot::avi(2)) = file;
+        let mut panel = Animations::connect(&mut model).unwrap();
+        for error in [
+            panel.show(2, &mut go).unwrap_err(),
+            panel.set_background(Slot::avi(2), LOOK, true, &mut go).unwrap_err(),
+            panel.set_power(None, Some(2), true, &mut go).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(words), "{error}");
+        }
+        assert_eq!((model.saved, model.choice), (None, [1, 1, 9, 0, 0, 0, 0]));
+        assert!(commands(&model, 0x7c).iter().all(|c| c.get(2) != Some(&1)));
+    }
+}
+
+#[test]
+fn a_decoder_that_gives_up_is_reported() {
+    let mut model = PanelModel::new(|m| m.undecodable = Some(Slot::avi(0)));
+    *model.file(Slot::avi(0)) = Some(avi());
+    let error = Animations::connect(&mut model).unwrap().show(0, &mut go).unwrap_err();
+    assert!(error.to_string().contains("gave up"));
+}
+
+#[test]
+fn without_memory_nothing_is_uploaded() {
+    let mut model = PanelModel::new(|m| m.memory_ok = false);
+    let mut panel = Animations::connect(&mut model).unwrap();
+    assert!(matches!(panel.upload(Slot::avi(0), &avi(), &mut go), Err(AnimationError::NotPossible(Reason::MEMORY))));
+    assert!(panel.state().is_ok());
+    assert_eq!(commands(&model, 0x73).len(), 0);
+}
+
+#[test]
+fn a_full_volume_is_noticed() {
+    let mut model = PanelModel::new(|m| m.total = 20_000);
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let error = panel.upload(Slot::avi(0), &avi(), &mut go).unwrap_err();
+    assert!(matches!(error, AnimationError::NoRoom { .. }));
+    // In a filled slot the old file makes some room, but not enough.
+    *model.file(Slot::avi(0)) = Some(vec![0; 10_000]);
+    let mut panel = Animations::connect(&mut model).unwrap();
+    assert!(matches!(panel.upload(Slot::avi(0), &avi(), &mut go), Err(AnimationError::Full)));
+    assert!(model.file(Slot::avi(0)).is_none());
+}
+
+#[test]
+fn a_cancelled_upload_leaves_no_file() {
+    let mut model = PanelModel::new(|_| {});
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let mut left = 3;
+    let error = panel.upload(Slot::avi(6), &avi(), &mut |_| { left -= 1; left > 0 }).unwrap_err();
+    assert!(matches!(error, AnimationError::Cancelled));
+    assert!(model.file(Slot::avi(6)).is_none());
+    assert_eq!(commands(&model, 0x73), [vec![0x73, 1], vec![0x73, 0xff], vec![0x73, 3]]);
+    Animations::connect(&mut model).unwrap().upload(Slot::avi(6), &avi(), &mut go).unwrap();
+}
+
+#[test]
+fn an_unplugged_panel_is_an_error_of_the_link() {
+    let mut model = PanelModel::new(|m| m.unplug_after = Some(2));
+    let error = Animations::connect(&mut model).unwrap().upload(Slot::avi(0), &avi(), &mut go).unwrap_err();
+    assert!(matches!(error, AnimationError::Link(LcdError::Usb(_))));
+}
+
+#[test]
+fn loading_is_followed_and_has_an_end() {
+    let mut model = PanelModel::new(|m| m.load_piece = 9000);
+    *model.file(Slot::avi(1)) = Some(avi());
+    let mut done = Vec::new();
+    let mut panel = Animations::connect(&mut model).unwrap();
+    panel.show(1, &mut |s| { if let Step::Loading { done: d, .. } = s { done.push(d) }; true }).unwrap();
+    assert!(done.len() > 3 && done.is_sorted());
+    // It stands still: give up instead of waiting for ever.
+    model.load_piece = 0;
+    let error = Animations::connect(&mut model).unwrap().show(1, &mut go).unwrap_err();
+    assert!(matches!(error, AnimationError::NotLoaded(slot) if slot == Slot::avi(1)));
+}

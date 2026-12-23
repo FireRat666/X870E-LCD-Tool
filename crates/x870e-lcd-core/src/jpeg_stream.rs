@@ -41,11 +41,11 @@ pub trait PanelLink: ReportLink {
     fn read_bulk(&mut self, data: &mut [u8], timeout: Duration) -> Result<usize, LcdError>;
 }
 
-fn u16_at(report: &[u8], at: usize) -> u16 {
+pub(crate) fn u16_at(report: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([report[at], report[at + 1]])
 }
 
-fn u32_at(report: &[u8], at: usize) -> u32 {
+pub(crate) fn u32_at(report: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([report[at], report[at + 1], report[at + 2], report[at + 3]])
 }
 
@@ -325,7 +325,8 @@ pub fn request(
         // Counted in reports and time-outs, so that it needs no clock
         for _ in 0..64 {
             match link.read_report(Duration::from_millis(200))? {
-                Some(r) if r[0] == REPORT_ID && r[1] == packet[1] && fits(&r) => return Ok(Some(r)),
+                // The reply to a query (F1, D0) has the number of its command (71, 50).
+                Some(r) if r[0] == REPORT_ID && r[1] & 0x7f == packet[1] & 0x7f && fits(&r) => return Ok(Some(r)),
                 Some(_) => {}
                 None => break,
             }
