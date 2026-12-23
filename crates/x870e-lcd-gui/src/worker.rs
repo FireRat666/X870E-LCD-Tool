@@ -151,7 +151,7 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
                 events.send(Event::JobFailed(explain(&e)));
             }
             match e {
-                LcdError::Hid(_) | LcdError::Usb(_) | LcdError::NotFound(..) => {
+                LcdError::Hid(_) | LcdError::Usb(_) | LcdError::NotFound(..) | LcdError::NoPanel => {
                     device = None;
                     events.send(Event::Disconnected(explain(&e)));
                 }
@@ -214,7 +214,7 @@ fn explain(error: &LcdError) -> String {
         "Install the udev rule (see README, Device Permissions), then press Reconnect."
     } else if matches!(error, LcdError::Usb(rusb_error) if rusb_error.to_string().contains("busy")) {
         "Another program uses the panel. Close it (or stop the x870e-lcd service), then press Reconnect."
-    } else if matches!(error, LcdError::Hid(_) | LcdError::Usb(_) | LcdError::NotFound(..)) {
+    } else if matches!(error, LcdError::Hid(_) | LcdError::Usb(_) | LcdError::NotFound(..) | LcdError::NoPanel) {
         "Check that the panel shows up in lsusb as 0b05:1c83 (Extreme) or 0b05:1d93 (Glacial) \
          and that no other program uses it, then press Reconnect."
     } else {

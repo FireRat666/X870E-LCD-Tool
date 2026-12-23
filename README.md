@@ -281,6 +281,9 @@ journalctl --user -u x870e-lcd.service -f
 
 ## Live Screen Streaming (`x870e-lcd-stream`)
 
+> [!NOTE]
+> Streaming works with the X870E Extreme only. On a Glacial, `x870e-lcd-stream` and `x870e-lcd backup-flash` stop with a message before they send anything.
+
 Stream custom 720×1280 content directly to the onboard LCD panel, without tearing at about 2 to 2.5 frames per second (requires the patched firmware).
 
 - **Videos play at their real speed.** Whenever the panel is ready it gets the newest frame, and the frames in between are left out. The tool measures how long a frame takes to send, so the rate follows from what the connection can take.
@@ -354,7 +357,7 @@ Official ASUS stock firmware `0109` contains several firmware bugs that prevent 
 `x870e-lcd-patcher` applies the unified 3-part patch suite to official stock firmware `0109` to enable 100% clean, tear-free live video streaming while preserving all factory wallpapers and animations.
 
 > [!NOTE]
-> Firmware patching and USB firmware flashing are currently designed and verified specifically for the ROG Crosshair X870E Extreme (`0b05:1c83`, FW 0109). Custom streaming patches should not be flashed onto a Glacial panel.
+> Firmware patching and USB firmware flashing are currently designed and verified specifically for the ROG Crosshair X870E Extreme (`0b05:1c83`, FW 0109). Custom streaming patches should not be flashed onto a Glacial panel. `x870e-lcd-flash` only looks for the Extreme's panel and for the update mode `0b05:1c82`. It is not known whether a Glacial uses the same id in update mode, so do not run it there.
 
 ```bash
 # 1. Inspect firmware (validates Sum32 checksum and patch status):

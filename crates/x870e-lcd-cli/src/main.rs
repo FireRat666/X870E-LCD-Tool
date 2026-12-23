@@ -12,7 +12,7 @@ use image::DynamicImage;
 use x870e_lcd_assets::{extract::extract, list_packs, packs_dir, AssetPack, Skin};
 use x870e_lcd_core::flash_backup::{backup_preload, Progress};
 use x870e_lcd_core::{
-    config_dir, encode_to_jpeg, process_image, DisplayMode, FitMode, HardwareMonitor, HwLayout, LcdDevice,
+    config_dir, encode_to_jpeg, process_image, DisplayMode, Feature, FitMode, HardwareMonitor, HwLayout, LcdDevice,
     SensorMetric, SlotCatalog, SlotEntry, CUSTOM_SLOT_COUNT,
 };
 
@@ -93,7 +93,8 @@ enum Commands {
     },
 
     /// Copy the panel's preload image (56 MB: animations, wallpapers, theme backgrounds) to a
-    /// file. Only reads. Needs the custom firmware built with FLASH_READ=1
+    /// file. Only reads. Needs the custom firmware built with FLASH_READ=1,
+    /// which only exists for the X870E Extreme
     BackupFlash {
         /// The new file. Default: backup/preload.bin in the configuration directory
         #[arg(short, long)]
@@ -424,7 +425,7 @@ fn parse_slot(text: &str) -> Result<u8, String> {
 }
 
 fn run_backup(output: &Path) -> Result<()> {
-    let mut device = LcdDevice::open().context("Failed to connect to LCD panel")?;
+    let mut device = LcdDevice::open_for(Feature::FlashBackup).context("Failed to connect to LCD panel")?;
     println!("Copying the preload image to {}", output.display());
     let (start, mut first) = (Instant::now(), None);
     let result = backup_preload(&mut device, output, &mut |progress| {

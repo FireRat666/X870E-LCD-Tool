@@ -8,13 +8,18 @@ use tracing::{debug, info};
 use crate::jpeg_stream::{PanelLink, Report, ReportLink};
 use crate::protocol::{
     self, upload, DisplayMode, HwLayout, LcdModel, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_IN,
-    BULK_EP_OUT, CUSTOM_SLOT_COUNT, LCD_PRODUCT_ID, PACKET_LEN, SUPPORTED_PRODUCT_IDS,
+    BULK_EP_OUT, CUSTOM_SLOT_COUNT, PACKET_LEN, SUPPORTED_PRODUCT_IDS,
 };
 
 #[derive(Error, Debug)]
 pub enum LcdError {
     #[error("Device not found (VID: 0x{0:04x}, PID: 0x{1:04x})")]
     NotFound(u16, u16),
+    #[error("No supported LCD panel found (0b05:1c83 of the X870E Extreme, 0b05:1d93 of the X870E Glacial)")]
+    NoPanel,
+    #[error("{0} is not available for the {name}: it has only been made for the panel of the {extreme}",
+        name = .1.display_name(), extreme = LcdModel::Extreme.display_name())]
+    Unsupported(Feature, LcdModel),
     #[error("HID API error: {0}")]
     Hid(#[from] hidapi::HidError),
     #[error("USB error: {0}")]
@@ -43,30 +48,65 @@ fn check_slot(slot: u8) -> Result<(), LcdError> {
     }
 }
 
+/// What needs more than ASUS's own settings, and with it the firmware of a certain panel
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// Raw and JPEG frames, and the diagnostics of the JPEG stream
+    Streaming,
+    /// Reading the preload image
+    FlashBackup,
+}
+
+impl std::fmt::Display for Feature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Streaming => "Streaming",
+            Self::FlashBackup => "The backup of the preload image",
+        })
+    }
+}
+
+/// Refuses features that only exist for another panel, before anything is sent.
+fn check_feature(model: LcdModel, feature: Feature) -> Result<(), LcdError> {
+    match model {
+        LcdModel::Extreme => Ok(()),
+        LcdModel::Glacial => Err(LcdError::Unsupported(feature, model)),
+    }
+}
+
 pub struct LcdDevice {
     hid: hidapi::HidDevice,
     usb_handle: rusb::DeviceHandle<rusb::GlobalContext>,
     model: LcdModel,
 }
 
-/// Opens the HID control channel of the first supported panel. Other programs can use it at
-/// the same time.
-fn open_hid() -> Result<(hidapi::HidDevice, LcdModel), LcdError> {
+/// Chooses the panel to use from the vendor id, product id and interface number of each HID
+/// device. With both models present it is the Extreme, whatever the order of the list. The
+/// control channel is interface 1; -1 means that the system does not tell. Another interface
+/// is only taken if a model has no such entry.
+fn choose_panel(devices: &[(u16, u16, i32)]) -> Option<(usize, LcdModel)> {
+    SUPPORTED_PRODUCT_IDS.iter().find_map(|&pid| {
+        let of_model = |&(vendor, product, _): &(u16, u16, i32)| vendor == ASUS_VENDOR_ID && product == pid;
+        let index = devices
+            .iter()
+            .position(|d| of_model(d) && matches!(d.2, 1 | -1))
+            .or_else(|| devices.iter().position(of_model))?;
+        Some((index, LcdModel::from_product_id(pid)?))
+    })
+}
+
+/// Opens the HID control channel of the panel, unless its model does not have the feature.
+/// Other programs can use the channel at the same time.
+fn open_hid(feature: Option<Feature>) -> Result<(hidapi::HidDevice, LcdModel), LcdError> {
     let hid_api = hidapi::HidApi::new()?;
-
-    let matched_hid = hid_api.device_list().find_map(|dev| {
-        let is_target_interface = dev.interface_number() == 1 || dev.interface_number() == -1;
-        if dev.vendor_id() == ASUS_VENDOR_ID && is_target_interface {
-            LcdModel::from_product_id(dev.product_id()).map(|model| (dev, model))
-        } else {
-            None
-        }
-    });
-
-    match matched_hid {
-        Some((info, model)) => Ok((info.open_device(&hid_api)?, model)),
-        None => open_fallback_hid(&hid_api),
+    let devices: Vec<_> = hid_api.device_list().collect();
+    let ids: Vec<_> =
+        devices.iter().map(|d| (d.vendor_id(), d.product_id(), d.interface_number())).collect();
+    let (index, model) = choose_panel(&ids).ok_or(LcdError::NoPanel)?;
+    if let Some(feature) = feature {
+        check_feature(model, feature)?;
     }
+    Ok((devices[index].open_device(&hid_api)?, model))
 }
 
 fn read_report(hid: &hidapi::HidDevice, timeout: Duration) -> Result<Option<Report>, LcdError> {
@@ -81,8 +121,9 @@ fn read_report(hid: &hidapi::HidDevice, timeout: Duration) -> Result<Option<Repo
 pub struct HidChannel(hidapi::HidDevice);
 
 impl HidChannel {
+    /// For the diagnostics of the stream, so only for a panel that can have it
     pub fn open() -> Result<Self, LcdError> {
-        Ok(Self(open_hid()?.0))
+        Ok(Self(open_hid(Some(Feature::Streaming))?.0))
     }
 }
 
@@ -132,7 +173,16 @@ impl LcdDevice {
 
     /// Discovers and opens both the HID control channel and Bulk USB channel.
     pub fn open() -> Result<Self, LcdError> {
-        let (hid_device, model) = open_hid()?;
+        Self::open_with(None)
+    }
+
+    /// Like [`Self::open`], but refuses a panel without the feature before it is opened.
+    pub fn open_for(feature: Feature) -> Result<Self, LcdError> {
+        Self::open_with(Some(feature))
+    }
+
+    fn open_with(feature: Option<Feature>) -> Result<Self, LcdError> {
+        let (hid_device, model) = open_hid(feature)?;
 
         let target_pid = model.product_id();
         let usb_handle = open_bulk_handle(target_pid)?;
@@ -160,6 +210,9 @@ impl LcdDevice {
     pub fn set_mode(&self, mode: DisplayMode) -> Result<(), LcdError> {
         if let DisplayMode::CustomSlot(slot) | DisplayMode::StaticImage(slot) = mode {
             check_slot(slot)?;
+        }
+        if mode == DisplayMode::FrameStream {
+            check_feature(self.model, Feature::Streaming)?;
         }
         debug!("Setting display mode to {:?}", mode);
         let sync = protocol::packet_sync();
@@ -353,6 +406,7 @@ impl LcdDevice {
     /// Sends a single raw 720x1280 BGRA8888 uncompressed video frame (3,686,400 bytes)
     /// to the LCD panel over USB Bulk Endpoint 2 with automatic safety pacing.
     pub fn send_stream_frame(&self, bgra_data: &[u8]) -> Result<(), LcdError> {
+        check_feature(self.model, Feature::Streaming)?;
         if bgra_data.len() != protocol::FRAME_RAW_SIZE {
             return Err(LcdError::BulkTransferFailed {
                 transferred: bgra_data.len(),
@@ -406,24 +460,67 @@ fn open_bulk_handle(target_pid: u16) -> Result<rusb::DeviceHandle<rusb::GlobalCo
     Err(LcdError::NotFound(ASUS_VENDOR_ID, target_pid))
 }
 
-/// Attempts to open any supported LCD device by product ID as a fallback when device enumeration misses it.
-fn open_fallback_hid(hid_api: &hidapi::HidApi) -> Result<(hidapi::HidDevice, LcdModel), LcdError> {
-    let mut last_err = None;
-    for &pid in SUPPORTED_PRODUCT_IDS {
-        match hid_api.open(ASUS_VENDOR_ID, pid) {
-            Ok(dev) => {
-                let model = LcdModel::from_product_id(pid).unwrap_or(LcdModel::Extreme);
-                return Ok((dev, model));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.map(LcdError::Hid).unwrap_or(LcdError::NotFound(ASUS_VENDOR_ID, LCD_PRODUCT_ID)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXTREME: (u16, u16, i32) = (0x0b05, 0x1c83, 1);
+    const GLACIAL: (u16, u16, i32) = (0x0b05, 0x1d93, 1);
+    /// Another ASUS device, another vendor with the same product, the panel's update mode
+    const OTHERS: [(u16, u16, i32); 3] = [(0x0b05, 0x19af, 1), (0x1234, 0x1d93, 1), (0x0b05, 0x1c82, 1)];
+
+    #[test]
+    fn the_panel_that_is_present_is_chosen() {
+        let [a, b, c] = OTHERS;
+        assert_eq!(choose_panel(&[a, b, EXTREME, c]), Some((2, LcdModel::Extreme)));
+        assert_eq!(choose_panel(&[a, b, c, GLACIAL]), Some((3, LcdModel::Glacial)));
+    }
+
+    #[test]
+    fn with_both_panels_the_extreme_is_chosen() {
+        assert_eq!(choose_panel(&[EXTREME, GLACIAL]), Some((0, LcdModel::Extreme)));
+        assert_eq!(choose_panel(&[GLACIAL, EXTREME]), Some((1, LcdModel::Extreme)));
+        let unnumbered = (EXTREME.0, EXTREME.1, -1);
+        assert_eq!(choose_panel(&[GLACIAL, unnumbered]), Some((1, LcdModel::Extreme)));
+    }
+
+    #[test]
+    fn without_a_panel_nothing_is_chosen() {
+        assert_eq!(choose_panel(&[]), None);
+        assert_eq!(choose_panel(&OTHERS), None);
+        let error = LcdError::NoPanel.to_string();
+        assert!(error.contains("0b05:1c83") && error.contains("0b05:1d93"));
+    }
+
+    #[test]
+    fn the_udev_rules_cover_all_panels() {
+        let rules = include_str!("../../../udev/99-x870e-lcd.rules");
+        for pid in SUPPORTED_PRODUCT_IDS {
+            for rule in [format!("ATTR{{idProduct}}==\"{pid:04x}\""), format!("ATTRS{{idProduct}}==\"{pid:04x}\"")] {
+                assert!(rules.contains(&rule), "{rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_control_interface_comes_first() {
+        let bulk = (GLACIAL.0, GLACIAL.1, 0);
+        assert_eq!(choose_panel(&[bulk, GLACIAL]), Some((1, LcdModel::Glacial)));
+        assert_eq!(choose_panel(&[bulk]), Some((0, LcdModel::Glacial)));
+    }
+
+    #[test]
+    fn the_glacial_has_no_streaming_and_no_backup() {
+        for feature in [Feature::Streaming, Feature::FlashBackup] {
+            assert!(check_feature(LcdModel::Extreme, feature).is_ok());
+            assert!(check_feature(LcdModel::Glacial, feature).is_err());
+        }
+        assert_eq!(
+            check_feature(LcdModel::Glacial, Feature::Streaming).unwrap_err().to_string(),
+            "Streaming is not available for the ROG Crosshair X870E Glacial (Experimental): it has \
+             only been made for the panel of the ROG Crosshair X870E Extreme"
+        );
+    }
 
     #[test]
     fn slots_the_panel_does_not_have_are_refused() {

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use x870e_lcd_core::jpeg_stream::{self, query_support, Reason, ReportLink, Support};
-use x870e_lcd_core::{HardwareMonitor, HidChannel, FRAME_RAW_SIZE};
+use x870e_lcd_core::{Feature, HardwareMonitor, HidChannel, LcdDevice, FRAME_RAW_SIZE};
 
 use crate::gui::StreamGuiApp;
 use crate::clock::SystemClock;
@@ -32,7 +32,7 @@ const SENSOR_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 #[command(name = "x870e-lcd-stream")]
-#[command(about = "Live video, telemetry dashboard, and media streaming utility for ASUS ROG X870E LCD")]
+#[command(about = "Live video, telemetry dashboard, and media streaming utility for the LCD of the ASUS ROG X870E Extreme")]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
@@ -331,7 +331,7 @@ fn run_cli_image(path: &PathBuf, fill: bool) -> Result<()> {
     let mut frame_buf = vec![0u8; FRAME_RAW_SIZE];
     renderer::image_to_bgra(&img, &mut frame_buf, fill);
 
-    let device = x870e_lcd_core::LcdDevice::open()?;
+    let device = LcdDevice::open_for(Feature::Streaming)?;
     device.enter_frame_stream()?;
 
     println!("Displaying image from {} on LCD panel...", path.display());

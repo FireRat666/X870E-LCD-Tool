@@ -8,7 +8,7 @@ pub mod jpeg_stream;
 pub mod image;
 pub mod catalog;
 
-pub use device::{HidChannel, LcdDevice, LcdError};
+pub use device::{Feature, HidChannel, LcdDevice, LcdError};
 pub use rusb::Error as UsbError;
 pub use protocol::{
     DisplayMode, HwLayout, LcdModel, CUSTOM_SLOT_COUNT, FRAME_BYTES_PER_PIXEL, FRAME_HEIGHT,

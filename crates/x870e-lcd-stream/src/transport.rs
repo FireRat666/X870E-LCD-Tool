@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use x870e_lcd_core::jpeg_stream::{query_support, PanelLink, Support};
-use x870e_lcd_core::{DisplayMode, LcdDevice};
+use x870e_lcd_core::{DisplayMode, Feature, LcdDevice};
 
 use crate::clock::{Clock, SystemClock};
 use crate::jpeg_transport::{check_capabilities, encode_frame, JpegTransport};
@@ -69,7 +69,7 @@ pub fn choose_mode(link: &mut dyn PanelLink) -> Result<(Mode, Option<x870e_lcd_c
 
 /// Opens the panel with the best way of sending its firmware offers.
 pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
-    let mut device = LcdDevice::open().context("Failed to open ASUS ROG X870E LCD panel over USB")?;
+    let mut device = LcdDevice::open_for(Feature::Streaming).context("Failed to open ASUS ROG X870E LCD panel over USB")?;
     let (mode, capabilities) = choose_mode(&mut device)?;
     let Some(capabilities) = capabilities else {
         return Ok((Box::new(PanelTransport::new(device)?), mode));
@@ -81,7 +81,8 @@ pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
     let transport = JpegTransport::new(
         device,
         capabilities,
-        Box::new(LcdDevice::open),
+        // The model is checked again each time the panel comes back
+        Box::new(|| LcdDevice::open_for(Feature::Streaming)),
         Box::new(encode_frame),
         Box::new(SystemClock::new()),
         first_seq,
