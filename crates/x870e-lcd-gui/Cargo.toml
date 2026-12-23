@@ -6,6 +6,8 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+x870e-lcd-assets = { path = "../x870e-lcd-assets" }
+x870e-lcd-preview = { path = "../x870e-lcd-preview" }
 x870e-lcd-core = { path = "../x870e-lcd-core" }
 eframe = { workspace = true }
 rfd = { workspace = true }

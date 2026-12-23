@@ -4250,7 +4250,9 @@ dependencies = [
  "rfd",
  "tracing",
  "tracing-subscriber",
+ "x870e-lcd-assets",
  "x870e-lcd-core",
+ "x870e-lcd-preview",
 ]
 
 [[package]]
