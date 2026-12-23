@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/x870e-lcd-assets",
+    "crates/x870e-lcd-preview",
     "crates/x870e-lcd-core",
     "crates/x870e-lcd-cli",
     "crates/x870e-lcd-gui",

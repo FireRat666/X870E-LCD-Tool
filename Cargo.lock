@@ -4265,6 +4265,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "x870e-lcd-preview"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "x870e-lcd-assets",
+ "x870e-lcd-core",
+]
+
+[[package]]
 name = "x870e-lcd-stream"
 version = "0.1.0"
 dependencies = [

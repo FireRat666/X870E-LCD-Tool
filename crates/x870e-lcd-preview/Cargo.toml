@@ -1,0 +1,12 @@
+[package]
+name = "x870e-lcd-preview"
+description = "Draws what the X870E LCD panel shows, from the geometry and text rules of its firmware"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+x870e-lcd-assets = { path = "../x870e-lcd-assets" }
+x870e-lcd-core = { path = "../x870e-lcd-core" }
+image = { workspace = true }
