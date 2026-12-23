@@ -233,7 +233,7 @@ impl App {
                 }
             });
             if !self.skin.used().iter().any(|n| n.starts_with("wallpaper")) {
-                hint(ui, "The pictures are only in the panel. They can be shown here if you have its preload image (see Assets).");
+                hint(ui, "The pictures are only in the panel. They can be shown here with the preload image or ASUS MB Manager (see Assets).");
             }
         });
 
@@ -442,21 +442,32 @@ impl App {
         section(ui, "Extract from your firmware", |ui| {
             row(ui, "Firmware file", |ui| {
                 file_choice(ui, self.firmware_path.as_deref(), || {
-                    self.events.run(|| pick("Firmware", "bin", WindowEvent::FirmwarePicked));
+                    self.events.run(|| pick("Firmware", &["bin"], WindowEvent::FirmwarePicked));
                 });
             });
             hint(ui, "The X870E Extreme's, for example ALDR4-S7R7-0109.bin (8 MB). It has the panel's fonts and icons, but no videos \
                       or wallpapers.");
             row(ui, "Preload image", |ui| {
                 file_choice(ui, self.preload_path.as_deref(), || {
-                    self.events.run(|| pick("Preload image", "bin", WindowEvent::PreloadPicked));
+                    self.events.run(|| pick("Preload image", &["bin"], WindowEvent::PreloadPicked));
                 });
                 if self.preload_path.is_some() && button(ui, "Remove", None) {
                     self.preload_path = None;
                 }
             });
             hint(ui, "Optional: the separate 56 MB image with the animations, wallpapers and theme backgrounds. \
-                      This tool cannot read it from the panel.");
+                      \
+                      With the custom firmware, \"x870e-lcd backup-flash\" copies it from the panel.");
+            row(ui, "ASUS MB Manager", |ui| {
+                file_choice(ui, self.mb_manager_path.as_deref(), || {
+                    self.events.run(|| pick("MB Manager", &["zip", "exe"], WindowEvent::MbManagerPicked));
+                });
+                if self.mb_manager_path.is_some() && button(ui, "Remove", None) {
+                    self.mb_manager_path = None;
+                }
+            });
+            hint(ui, "Optional: MB_ModelApp_*.zip as downloaded from ASUS, or the installed program. It has the wallpapers and \
+                      small previews of the animations, for use without a preload image. The program is not run.");
             row(ui, "Name of the pack", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.pack_name).desired_width(200.0));
             });
@@ -491,9 +502,10 @@ impl App {
     fn start_extraction(&mut self) {
         let Some(firmware) = self.firmware_path.clone() else { return };
         let (preload, name, overwrite) = (self.preload_path.clone(), self.pack_name.clone(), self.pack_overwrite);
+        let mb_manager = self.mb_manager_path.clone();
         self.extracting = true;
         self.events.run(move || {
-            let result = extract(&firmware, preload.as_deref(), None, &packs_dir(), &name, overwrite);
+            let result = extract(&firmware, preload.as_deref(), mb_manager.as_deref(), &packs_dir(), &name, overwrite);
             WindowEvent::Extracted(result.map_err(|e| e.to_string()))
         });
     }
@@ -515,8 +527,8 @@ impl App {
     }
 }
 
-fn pick(kind: &str, extension: &str, event: fn(std::path::PathBuf) -> WindowEvent) -> WindowEvent {
-    let dialog = rfd::FileDialog::new().add_filter(kind, &[extension]).add_filter("All files", &["*"]);
+fn pick(kind: &str, extensions: &[&str], event: fn(std::path::PathBuf) -> WindowEvent) -> WindowEvent {
+    let dialog = rfd::FileDialog::new().add_filter(kind, extensions).add_filter("All files", &["*"]);
     dialog.pick_file().map_or(WindowEvent::Nothing(None), event)
 }
 

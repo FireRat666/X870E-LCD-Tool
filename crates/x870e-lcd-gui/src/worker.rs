@@ -59,6 +59,7 @@ pub enum WindowEvent {
     CropPreview { image: egui::ColorImage, kilobytes: usize },
     FirmwarePicked(std::path::PathBuf),
     PreloadPicked(std::path::PathBuf),
+    MbManagerPicked(std::path::PathBuf),
     Extracted(Result<x870e_lcd_assets::extract::Extracted, String>),
     SkinLoaded { id: Option<String>, skin: Result<Arc<Skin>, String> },
     /// A dialog was closed without a choice, or a file could not be read.

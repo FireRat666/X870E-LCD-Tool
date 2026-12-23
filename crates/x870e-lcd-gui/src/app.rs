@@ -183,6 +183,7 @@ pub struct App {
     pub skin_loading: bool,
     pub firmware_path: Option<PathBuf>,
     pub preload_path: Option<PathBuf>,
+    pub mb_manager_path: Option<PathBuf>,
     pub pack_name: String,
     pub pack_overwrite: bool,
     pub extracting: bool,
@@ -266,6 +267,7 @@ impl App {
             skin_loading: false,
             firmware_path: None,
             preload_path: None,
+            mb_manager_path: None,
             pack_name: "firmware".to_string(),
             pack_overwrite: false,
             extracting: false,
@@ -555,6 +557,7 @@ impl App {
             }
             WindowEvent::FirmwarePicked(path) => self.firmware_path = Some(path),
             WindowEvent::PreloadPicked(path) => self.preload_path = Some(path),
+            WindowEvent::MbManagerPicked(path) => self.mb_manager_path = Some(path),
             WindowEvent::Extracted(result) => {
                 self.extracting = false;
                 self.packs = x870e_lcd_assets::list_packs(&packs_dir());
