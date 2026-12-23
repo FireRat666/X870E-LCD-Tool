@@ -74,10 +74,6 @@ pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
     let Some(capabilities) = capabilities else {
         return Ok((Box::new(PanelTransport::new(device)?), mode));
     };
-    // Any number, so that events of an earlier stream do not fit
-    let first_seq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |t| t.subsec_micros() as u16);
     let transport = JpegTransport::new(
         device,
         capabilities,
@@ -85,7 +81,6 @@ pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
         Box::new(|| LcdDevice::open_for(Feature::Streaming)),
         Box::new(encode_frame),
         Box::new(SystemClock::new()),
-        first_seq,
     )?;
     Ok((Box::new(transport), mode))
 }

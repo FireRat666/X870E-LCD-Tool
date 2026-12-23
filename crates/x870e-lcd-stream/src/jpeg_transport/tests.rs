@@ -1,4 +1,5 @@
 use super::*;
+use x870e_lcd_core::jpeg_stream::ReportLink;
 use crate::panel_model::{ms, Firmware, Model, Panel};
 use crate::playback::Taken;
 use crate::streamer::{stream, StreamerStats};
@@ -31,7 +32,7 @@ struct Run {
 }
 
 /// Streams a video of `fps` that is always asked for the frame of this moment.
-fn play(panel: &Panel, fps: u64, seconds: u64, largest: usize, first_seq: u16) -> Run {
+fn play(panel: &Panel, fps: u64, seconds: u64, largest: usize) -> Run {
     let mut link = panel.connect().unwrap();
     let (mode, capabilities) = choose_mode(&mut link).unwrap();
     assert_eq!(mode, Mode::Jpeg);
@@ -42,7 +43,6 @@ fn play(panel: &Panel, fps: u64, seconds: u64, largest: usize, first_seq: u16) -
         Box::new(move || again.connect()),
         test_encoder(largest),
         Box::new(panel.clock.clone()),
-        first_seq,
     )
     .unwrap();
     let stats = StreamerStats::new(250);
@@ -82,7 +82,7 @@ fn worst_delay(model: &Model, fps: u64) -> Duration {
 #[test]
 fn a_30_fps_video_plays_at_the_refresh_rate() {
     let panel = Panel::new(|_| ());
-    let run = play(&panel, 30, 20, 250_000, 0);
+    let run = play(&panel, 30, 20, 250_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 2, 20) > 29.0, "{}", rate(&model, 2, 20));
@@ -97,7 +97,7 @@ fn a_30_fps_video_plays_at_the_refresh_rate() {
 #[test]
 fn a_60_fps_video_is_limited_to_the_refresh_rate_in_real_time() {
     let panel = Panel::new(|_| ());
-    play(&panel, 60, 20, 250_000, 0).result.unwrap();
+    play(&panel, 60, 20, 250_000).result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 2, 20) > 29.0);
     assert!(worst_delay(&model, 60) < ms(150));
@@ -107,7 +107,7 @@ fn a_60_fps_video_is_limited_to_the_refresh_rate_in_real_time() {
 fn a_slow_link_gets_less_quality_before_fewer_frames() {
     // 450 KB would need 60 ms.
     let panel = Panel::new(|m| m.link_speed = 7_000);
-    let run = play(&panel, 30, 60, 450_000, 0);
+    let run = play(&panel, 30, 60, 450_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 20, 60) > 27.0, "{}", rate(&model, 20, 60));
@@ -119,7 +119,7 @@ fn a_slow_link_gets_less_quality_before_fewer_frames() {
 #[test]
 fn a_slow_decoder_gets_fewer_frames_without_delay() {
     let panel = Panel::new(|m| m.decode = ms(50));
-    let run = play(&panel, 30, 60, 250_000, 0);
+    let run = play(&panel, 30, 60, 250_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     // Every second refresh
@@ -133,7 +133,7 @@ fn a_slow_decoder_gets_fewer_frames_without_delay() {
 #[test]
 fn frames_that_are_too_large_are_encoded_again() {
     let panel = Panel::new(|m| m.buffer_size = 200 * 1024);
-    let run = play(&panel, 30, 3, 400_000, 0);
+    let run = play(&panel, 30, 3, 400_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(model.shown.iter().all(|(_, d)| d.len() <= 200 * 1024));
@@ -143,7 +143,7 @@ fn frames_that_are_too_large_are_encoded_again() {
 #[test]
 fn refused_frames_are_skipped() {
     let panel = Panel::new(|m| m.busy = |n| (100..130).contains(&n));
-    play(&panel, 30, 10, 250_000, 0).result.unwrap();
+    play(&panel, 30, 10, 250_000).result.unwrap();
     let model = panel.model.lock().unwrap();
     assert_eq!(model.transfers, model.accepted, "no data without permission");
     assert!(rate(&model, 6, 10) > 29.0);
@@ -156,39 +156,86 @@ fn lost_events_and_replies_do_not_stop_the_stream() {
         m.lose_event = |n| n % 10 == 3 || (50..53).contains(&n);
         m.lose_reply = |n| n % 97 == 40;
     });
-    let run = play(&panel, 30, 20, 250_000, 0);
+    let run = play(&panel, 30, 20, 250_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(run.transport.lost_events > 10);
-    assert!(rate(&model, 5, 20) > 22.0, "{}", rate(&model, 5, 20));
+    // The next event shows that one was lost. That costs one refresh, no time-out.
+    assert!(rate(&model, 5, 20) > 25.0, "{}", rate(&model, 5, 20));
+    assert_eq!(model.transfers, model.accepted, "the state tells that a frame was accepted");
     assert!(worst_delay(&model, 30) < ms(150));
 }
 
 #[test]
 fn single_bad_frames_are_survived_and_many_end_the_stream() {
     let panel = Panel::new(|m| m.bad = |n| n % 20 == 7);
-    let run = play(&panel, 30, 10, 250_000, 0);
+    let run = play(&panel, 30, 10, 250_000);
     run.result.unwrap();
     assert!(run.transport.failed > 10);
     assert!(rate(&panel.model.lock().unwrap(), 2, 10) > 26.0);
 
     let panel = Panel::new(|m| m.bad = |_| true);
-    let error = play(&panel, 30, 10, 250_000, 0).result.unwrap_err().to_string();
+    let error = play(&panel, 30, 10, 250_000).result.unwrap_err().to_string();
     assert!(error.contains("decoding failed"), "{error}");
 }
 
 #[test]
 fn a_transfer_that_stops_is_cancelled() {
     let panel = Panel::new(|m| m.stall = |n| n == 60);
-    play(&panel, 30, 10, 250_000, 0).result.unwrap();
+    play(&panel, 30, 10, 250_000).result.unwrap();
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 5, 10) > 29.0);
+    drop(model);
+
+    let panel = Panel::new(|m| m.stall = |_| true);
+    let error = play(&panel, 30, 200, 250_000).result;
+    assert!(error.is_ok(), "tries again and again, like after unplugging");
+    assert!(panel.model.lock().unwrap().connections > 5);
+}
+
+#[test]
+fn a_panel_without_state_replies_is_opened_again() {
+    let panel = Panel::new(|m| {
+        m.lose_reply = |n| (60..200).contains(&n);
+        m.lose_state = |n| (1..40).contains(&n);
+    });
+    play(&panel, 30, 60, 250_000).result.unwrap();
+    let model = panel.model.lock().unwrap();
+    assert!(model.connections > 1);
+    assert!(rate(&model, 50, 60) > 29.0);
+}
+
+#[test]
+fn a_frame_that_never_ends_stops_the_stream() {
+    let panel = Panel::new(|m| m.decode = ms(1_000_000));
+    let error = play(&panel, 30, 60, 250_000).result.unwrap_err().to_string();
+    assert!(error.contains("does not finish"), "{error}");
+    assert!(panel.clock.now() < ms(10_000));
+}
+
+#[test]
+fn events_of_an_earlier_stream_are_ignored() {
+    // The first program ends without reading its events or leaving the screen.
+    let panel = Panel::new(|m| m.last_seq = 0xfffe);
+    let mut link = panel.connect().unwrap();
+    let mut mode = [0; 65];
+    mode[..3].copy_from_slice(&[0xec, 0x51, 0x20]);
+    link.write_report(&mode).unwrap();
+    panel.clock.sleep(ms(400));
+    for seq in [0xffff, 0] {
+        link.write_report(&packet_announce(200, seq)).unwrap();
+        link.write_bulk(&[0; 200], ms(100)).unwrap();
+    }
+    let run = play(&panel, 30, 10, 250_000);
+    run.result.unwrap();
+    assert_eq!((run.transport.failed, run.transport.lost_events), (0, 0));
+    assert!(rate(&panel.model.lock().unwrap(), 2, 10) > 29.0);
 }
 
 #[test]
 fn sequence_numbers_wrap() {
-    let panel = Panel::new(|_| ());
-    let run = play(&panel, 30, 10, 250_000, 0xffc0);
+    let panel = Panel::new(|m| m.last_seq = 0xffc0);
+    let run = play(&panel, 30, 10, 250_000);
     run.result.unwrap();
     assert!(run.transport.next_seq < 0x1000);
     assert_eq!(run.transport.lost_events, 0);
@@ -198,16 +245,24 @@ fn sequence_numbers_wrap() {
 #[test]
 fn an_unplugged_panel_is_found_again() {
     let panel = Panel::new(|m| m.unplugged = Some((ms(4000), ms(9500))));
-    let run = play(&panel, 30, 20, 250_000, 0);
+    let run = play(&panel, 30, 20, 250_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert_eq!(model.connections, 2);
     assert_eq!(rate(&model, 5, 9), 0.0);
     assert!(rate(&model, 12, 20) > 29.0);
     assert!(worst_delay(&model, 30) < ms(150), "no old frame after the pause");
+    drop(model);
+
+    // One that keeps its power still has the events of before.
+    let panel = Panel::new(|m| (m.unplugged, m.keeps_power) = (Some((ms(4000), ms(5500))), true));
+    let run = play(&panel, 30, 12, 250_000);
+    run.result.unwrap();
+    assert_eq!(run.transport.lost_events, 0);
+    assert!(rate(&panel.model.lock().unwrap(), 8, 12) > 29.0);
 
     let panel = Panel::new(|m| m.unplugged = Some((ms(4000), ms(1_000_000))));
-    let error = play(&panel, 30, 200, 250_000, 0).result.unwrap_err().to_string();
+    let error = play(&panel, 30, 200, 250_000).result.unwrap_err().to_string();
     assert!(error.contains("did not come back"), "{error}");
 }
 
@@ -220,7 +275,7 @@ fn a_lost_still_picture_is_sent_again() {
         let capabilities = choose_mode(&mut link).unwrap().1.unwrap();
         let (clock, again) = (Box::new(panel.clock.clone()), panel.clone());
         let connect = Box::new(move || again.connect());
-        let mut transport = JpegTransport::new(link, capabilities, connect, test_encoder(100_000), clock, 0).unwrap();
+        let mut transport = JpegTransport::new(link, capabilities, connect, test_encoder(100_000), clock).unwrap();
         let (clock, mut first) = (panel.clock.clone(), true);
         let mut source = move |_: &mut Vec<u8>, _: &StreamerStats| {
             Ok(match clock.now() {
@@ -236,7 +291,10 @@ fn a_lost_still_picture_is_sent_again() {
     // The stream screen needs a moment, so the first announcements are refused.
     assert_eq!(still(|_| ()), (1, 1));
     assert_eq!(still(|m| m.bad = |n| n < 2), (3, 1));
-    assert_eq!(still(|m| m.unplugged = Some((ms(3000), ms(5000)))), (1, 1));
+    // Only the state shows that the newest event was lost.
+    assert_eq!(still(|m| m.lose_event = |n| n == 0), (2, 2));
+    // Unplugging is noticed although nothing is being sent.
+    assert_eq!(still(|m| m.unplugged = Some((ms(3000), ms(5000)))), (2, 2));
 }
 
 #[test]
@@ -246,7 +304,7 @@ fn another_program_can_take_the_screen() {
     let capabilities = choose_mode(&mut link).unwrap().1.unwrap();
     let connect = Box::new(|| Err(LcdError::NotFound(0, 0)));
     let clock = Box::new(panel.clock.clone());
-    let mut transport = JpegTransport::new(link, capabilities, connect, test_encoder(100_000), clock, 0).unwrap();
+    let mut transport = JpegTransport::new(link, capabilities, connect, test_encoder(100_000), clock).unwrap();
     let clock = panel.clock.clone();
     let model = panel.model.clone();
     let mut n = 0u64;
@@ -286,7 +344,7 @@ fn other_firmware_gets_raw_frames() {
 #[test]
 fn diagnostics_text() {
     let panel = Panel::new(|_| ());
-    play(&panel, 30, 3, 250_000, 0).result.unwrap();
+    play(&panel, 30, 3, 250_000).result.unwrap();
     let text = crate::diagnostics(&mut panel.connect().unwrap(), true).unwrap();
     assert!(text.contains("4 buffers of 512 KB") && text.contains("ready"), "{text}");
     let panel = Panel::new(|m| m.firmware = Firmware::Stock);

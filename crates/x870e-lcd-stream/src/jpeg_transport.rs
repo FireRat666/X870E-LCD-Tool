@@ -8,8 +8,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 use x870e_lcd_core::jpeg_stream::{
-    self, packet_announce, packet_cancel, query_support, AnnounceReply, Capabilities, FrameEvent, Message,
-    Outcome, PanelLink, Reason, ReplyStatus, Support,
+    self, cancel_and_get_state, is_after, packet_announce, packet_cancel, packet_state, query_support,
+    AnnounceReply, Capabilities, FrameEvent, Ledger, Message, Outcome, PanelLink, Reason, ReplyStatus, State,
+    Support,
 };
 use x870e_lcd_core::{protocol, DisplayMode, LcdError, FRAME_HEIGHT, FRAME_WIDTH};
 
@@ -23,17 +24,22 @@ const USUAL_REFRESH_MHZ: u32 = 29_780;
 const REPLY_TIMEOUT: Duration = Duration::from_millis(100);
 /// The panel itself gives a frame up when its data stops for 500 ms.
 const DATA_TIMEOUT: Duration = Duration::from_millis(600);
-/// A frame without an event after this time: the event was lost.
+/// A frame is open for this long and no event came: ask the panel for its state.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Events that the panel made before its state may come this much later.
+const LATE_EVENTS: Duration = Duration::from_millis(50);
 /// The panel needs a moment to show its stream screen.
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Wait after a frame the panel did not take
 const RETRY: Duration = Duration::from_millis(20);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-/// This many bad frames or missing replies in a row are no accident.
+/// This many bad frames, missing replies, broken transfers, or states with the same open
+/// frame in a row are no accident.
 const MAX_FAILURES: u32 = 10;
 const MAX_SILENCE: u32 = 5;
+const MAX_BROKEN: u32 = 5;
+const MAX_STUCK: u32 = 5;
 
 /// Encodes a BGRA frame with a quality from 1 to 100.
 pub type Encode = Box<dyn FnMut(&[u8], u8, &mut Vec<u8>) -> Result<()> + Send>;
@@ -152,9 +158,18 @@ impl Rate {
     }
 }
 
+/// A frame the panel has accepted and not ended yet
 struct InFlight {
     seq: u16,
-    sent: Duration,
+    accepted: Duration,
+}
+
+/// What one read gave. Events are handled by the read itself.
+enum Input {
+    Nothing,
+    Announced(AnnounceReply),
+    State(State),
+    Other,
 }
 
 /// What became of the newest picture
@@ -163,12 +178,6 @@ enum Newest {
     Unknown,
     Shown,
     Lost,
-}
-
-enum Announced {
-    Accepted,
-    /// Not taken now
-    Skipped,
 }
 
 pub struct JpegTransport<L> {
@@ -184,16 +193,24 @@ pub struct JpegTransport<L> {
     in_flight: VecDeque<InFlight>,
     newest: Newest,
     newest_seq: u16,
+    /// Number of the newest event. Those up to it are old or came twice.
+    last_event: u16,
+    /// When the panel last said something about its frames, or was asked in vain
+    last_news: Duration,
     rate: Rate,
     last_start: Duration,
-    /// When the stream screen was asked for, until the first frame is accepted
-    screen_requested: Option<Duration>,
+    /// When the stream screen was asked for
+    screen_requested: Duration,
+    /// No frame was accepted since then.
+    screen_pending: bool,
     screen_left: bool,
     unplugged: Option<Duration>,
     last_attempt: Duration,
     /// Consecutive
     errors: u32,
     silences: u32,
+    broken: u32,
+    stuck: u32,
     /// Moments when the last frames were shown
     recent: VecDeque<Duration>,
     pub shown: u64,
@@ -210,7 +227,6 @@ impl<L: PanelLink> JpegTransport<L> {
         connect: Connect<L>,
         encode: Encode,
         clock: Box<dyn Clock>,
-        first_seq: u16,
     ) -> Result<Self> {
         let now = clock.now();
         let mut transport = Self {
@@ -221,18 +237,23 @@ impl<L: PanelLink> JpegTransport<L> {
             capabilities,
             refresh: Duration::ZERO,
             jpeg: Vec::new(),
-            next_seq: first_seq,
+            next_seq: 0,
             in_flight: VecDeque::new(),
             newest: Newest::Unknown,
-            newest_seq: first_seq,
+            newest_seq: 0,
+            last_event: 0,
+            last_news: now,
             rate: Rate::new(now),
             last_start: now,
-            screen_requested: None,
+            screen_requested: now,
+            screen_pending: true,
             screen_left: false,
             unplugged: None,
             last_attempt: now,
             errors: 0,
             silences: 0,
+            broken: 0,
+            stuck: 0,
             recent: VecDeque::new(),
             shown: 0,
             dropped: 0,
@@ -250,17 +271,22 @@ impl<L: PanelLink> JpegTransport<L> {
             mhz @ 10_000..=200_000 => mhz,
             _ => USUAL_REFRESH_MHZ,
         };
-        // Frames of an earlier stream
-        link.write_report(&packet_cancel())?;
+        // Events up to this number belong to an earlier stream, and so do the frames that
+        // are still open. Their numbers are not used here, so their events fit no frame.
+        let ledger = cancel_and_get_state(&mut link)?.ledger;
         link.write_report(&protocol::packet_sync())?;
         link.write_report(&protocol::packet_set_mode(DisplayMode::FrameStream))?;
         let now = self.clock.now();
         self.capabilities = capabilities;
         self.refresh = Duration::from_secs_f64(1e3 / f64::from(refresh_mhz));
         self.in_flight.clear();
+        self.last_event = ledger.number;
+        self.last_news = now;
+        self.next_seq = ledger.last.wrapping_add(1);
         self.rate.restart(now);
-        self.screen_requested = Some(now);
-        (self.errors, self.silences) = (0, 0);
+        self.screen_requested = now;
+        self.screen_pending = true;
+        (self.errors, self.silences, self.broken, self.stuck) = (0, 0, 0, 0);
         self.unplugged = None;
         self.link = Some(link);
         Ok(())
@@ -304,51 +330,152 @@ impl<L: PanelLink> JpegTransport<L> {
         Ok(false)
     }
 
-    /// Reads one report if one comes in time. Returns the reply to an announcement, if it
-    /// was one. Events are handled here.
-    fn read(&mut self, timeout: Duration) -> Result<Option<AnnounceReply>> {
-        let Some(link) = &mut self.link else { return Ok(None) };
-        match link.read_report(timeout) {
-            Ok(None) => {}
+    /// Reads one report if one comes in time.
+    fn read(&mut self, timeout: Duration) -> Result<Input> {
+        let Some(link) = &mut self.link else { return Ok(Input::Nothing) };
+        Ok(match link.read_report(timeout) {
+            Ok(None) => Input::Nothing,
             Ok(Some(report)) => match Message::parse(&report) {
-                Some(Message::Announced(reply)) => return Ok(Some(reply)),
-                Some(Message::Event(event)) => self.on_event(event)?,
-                Some(Message::State(_)) | None => {}
+                Some(Message::Announced(reply)) => Input::Announced(reply),
+                Some(Message::State(state)) => Input::State(state),
+                Some(Message::Event(event)) => {
+                    self.on_event(event)?;
+                    Input::Other
+                }
+                None => Input::Other,
             },
-            Err(e) => self.disconnected(e),
-        }
-        self.expire();
-        Ok(None)
+            Err(e) => {
+                self.disconnected(e);
+                Input::Nothing
+            }
+        })
     }
 
     /// Handles the reports that are already there.
-    fn poll(&mut self) -> Result<()> {
+    fn drain(&mut self) -> Result<()> {
         // Enough to catch up, and no endless loop with a panel that talks all the time
-        for _ in 0..16 {
-            let (before, link) = (self.in_flight.len(), self.link.is_some());
-            if before == 0 || !link {
-                break;
-            }
-            self.read(Duration::ZERO)?;
-            if self.in_flight.len() == before {
+        for _ in 0..64 {
+            if let Input::Nothing = self.read(Duration::ZERO)? {
                 break;
             }
         }
         Ok(())
     }
 
+    /// Reads until `pick` finds what it looks for.
+    fn wait_for<T>(&mut self, timeout: Duration, pick: impl Fn(&Self, Input) -> Option<T>) -> Result<Option<T>> {
+        let end = self.clock.now() + timeout;
+        while self.link.is_some() {
+            let left = end.saturating_sub(self.clock.now());
+            if left.is_zero() {
+                break;
+            }
+            let input = self.read(left)?;
+            if let Some(found) = pick(self, input) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn write(&mut self, packet: &jpeg_stream::Report) {
+        if let Some(Err(e)) = self.link.as_mut().map(|link| link.write_report(packet)) {
+            self.disconnected(e);
+        }
+    }
+
+    /// Asks which frames are open and ends the others. `None`: no answer, or no panel.
+    fn ask_state(&mut self) -> Result<Option<Ledger>> {
+        // An answer to an earlier question would be out of date.
+        self.drain()?;
+        let mut answer = None;
+        for _ in 0..2 {
+            self.write(&packet_state());
+            answer = self.wait_for(REPLY_TIMEOUT, |_, input| match input {
+                Input::State(state) => Some(state.ledger),
+                _ => None,
+            })?;
+            if answer.is_some() {
+                break;
+            }
+        }
+        self.last_news = self.clock.now();
+        let Some(ledger) = answer else {
+            self.silences += 1;
+            if self.link.is_some() && self.silences >= MAX_SILENCE {
+                self.disconnected(LcdError::Panel("it does not answer".into()));
+            }
+            return Ok(None);
+        };
+        self.silences = 0;
+        // Replies overtake events, and an event tells more.
+        if is_after(ledger.number, self.last_event) {
+            self.wait_for(LATE_EVENTS, |this, _| (!is_after(ledger.number, this.last_event)).then_some(()))?;
+        }
+        self.end_unreported(&ledger);
+        Ok(Some(ledger))
+    }
+
+    /// Asks for the state when a frame is open for too long: the event of the newest frame
+    /// may be lost, and no other event would show that.
+    fn check_open(&mut self) -> Result<()> {
+        let now = self.clock.now();
+        let Some(frame) = self.in_flight.front() else { return Ok(()) };
+        let seq = frame.seq;
+        if self.link.is_none() || now.saturating_sub(frame.accepted.max(self.last_news)) < EVENT_TIMEOUT {
+            return Ok(());
+        }
+        if self.ask_state()?.is_some_and(|ledger| ledger.open().contains(&seq)) {
+            self.stuck += 1;
+            if self.stuck >= MAX_STUCK {
+                bail!("The panel accepted a frame but does not finish it");
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        self.drain()?;
+        self.check_open()
+    }
+
+    /// Frames that ended without an event. How they ended is not known.
+    fn end_unreported(&mut self, ledger: &Ledger) {
+        let before = self.in_flight.len();
+        self.in_flight.retain(|f| !ledger.has_ended(f.seq));
+        let lost = before - self.in_flight.len();
+        if lost > 0 {
+            self.stuck = 0;
+        }
+        self.lost_events += lost as u64;
+        self.rate.ended += lost as u32;
+        if self.newest == Newest::Unknown && ledger.has_ended(self.newest_seq) {
+            // Perhaps it was shown, but sending it once more does no harm.
+            self.newest = Newest::Lost;
+        }
+    }
+
     fn on_event(&mut self, event: FrameEvent) -> Result<()> {
-        // Other numbers belong to a frame that was given up, or to an earlier stream.
-        let Some(at) = self.in_flight.iter().position(|f| f.seq == event.seq) else { return Ok(()) };
-        self.in_flight.remove(at);
+        if !is_after(event.ledger.number, self.last_event) {
+            return Ok(());
+        }
+        self.last_event = event.ledger.number;
+        self.last_news = self.clock.now();
+        // Another number belongs to an earlier stream, or to a frame that was given up.
+        if let Some(at) = self.in_flight.iter().position(|f| f.seq == event.seq) {
+            self.in_flight.remove(at);
+            self.stuck = 0;
+            self.on_end(event)?;
+        }
+        self.end_unreported(&event.ledger);
+        Ok(())
+    }
+
+    fn on_end(&mut self, event: FrameEvent) -> Result<()> {
         self.rate.ended += 1;
         let newest = event.seq == self.newest_seq;
         match event.outcome {
             Outcome::Shown => {
-                // The panel shows whole frames in order, so the ones before are done too.
-                self.lost_events += at as u64;
-                self.rate.ended += at as u32;
-                self.in_flight.drain(..at);
                 self.shown += 1;
                 self.errors = 0;
                 self.recent.push_back(self.clock.now());
@@ -362,9 +489,15 @@ impl<L: PanelLink> JpegTransport<L> {
                 if newest {
                     self.newest = Newest::Lost;
                 }
-                if event.reason == Reason::SCREEN_LEFT && self.screen_requested.is_none() {
-                    self.screen_left = true;
-                    bail!("The panel left its stream screen: another program changed what it shows");
+                if event.reason == Reason::SCREEN_LEFT {
+                    // The stream screen of an earlier stream can take a frame before the
+                    // panel changes to the one asked for.
+                    if self.clock.now() - self.screen_requested < SCREEN_TIMEOUT {
+                        self.screen_pending = true;
+                    } else {
+                        self.screen_left = true;
+                        bail!("The panel left its stream screen: another program changed what it shows");
+                    }
                 }
             }
             Outcome::Error => {
@@ -380,25 +513,6 @@ impl<L: PanelLink> JpegTransport<L> {
             }
         }
         Ok(())
-    }
-
-    /// Gives up waiting for events that must have been lost.
-    fn expire(&mut self) {
-        let now = self.clock.now();
-        while self.in_flight.front().is_some_and(|f| now - f.sent > EVENT_TIMEOUT) {
-            let frame = self.in_flight.pop_front().unwrap();
-            self.lost_events += 1;
-            if frame.seq == self.newest_seq {
-                // Perhaps it was shown, but sending it once more does no harm.
-                self.newest = Newest::Lost;
-            }
-        }
-    }
-
-    fn cancel(&mut self) {
-        if let Some(Err(e)) = self.link.as_mut().map(|link| link.write_report(&packet_cancel())) {
-            self.disconnected(e);
-        }
     }
 
     /// Encodes `frame` to a size that fits in a buffer of the panel.
@@ -421,56 +535,41 @@ impl<L: PanelLink> JpegTransport<L> {
         Ok(())
     }
 
-    fn announce(&mut self, seq: u16) -> Result<Announced> {
-        let packet = packet_announce(self.jpeg.len() as u32, seq);
-        let Some(link) = &mut self.link else { return Ok(Announced::Skipped) };
-        if let Err(e) = link.write_report(&packet) {
-            self.disconnected(e);
-            return Ok(Announced::Skipped);
-        }
-        let end = self.clock.now() + REPLY_TIMEOUT;
-        let reply = loop {
-            let left = end.saturating_sub(self.clock.now());
-            if left.is_zero() {
-                break None;
-            }
-            match self.read(left)? {
-                Some(reply) if reply.seq == seq => break Some(reply),
-                _ if self.link.is_none() => return Ok(Announced::Skipped),
-                _ => {}
-            }
-        };
+    /// Whether the panel takes the frame. If so, its data must follow.
+    fn announce(&mut self, seq: u16) -> Result<bool> {
+        self.write(&packet_announce(self.jpeg.len() as u32, seq));
+        let reply = self.wait_for(REPLY_TIMEOUT, |_, input| match input {
+            Input::Announced(reply) if reply.seq == seq => Some(reply),
+            _ => None,
+        })?;
         let Some(reply) = reply else {
-            self.silences += 1;
-            self.cancel();
-            if self.silences >= MAX_SILENCE {
-                self.disconnected(LcdError::Panel("it does not answer".into()));
+            // Only the list tells: `last` is 0 both for frame 0 and for none.
+            let ledger = self.ask_state()?;
+            if ledger.is_none() {
+                // If it was accepted, the panel must not wait for its data.
+                self.write(&packet_cancel());
             }
-            return Ok(Announced::Skipped);
+            return Ok(ledger.is_some_and(|l| l.open().contains(&seq)) && self.link.is_some());
         };
         self.silences = 0;
         match (reply.status, reply.reason) {
-            (ReplyStatus::Ok, _) => {
-                if self.screen_requested.take().is_some() {
-                    self.rate.restart(self.clock.now());
-                }
-                return Ok(Announced::Accepted);
-            }
+            (ReplyStatus::Ok, _) => return Ok(true),
             (ReplyStatus::Unknown, _) => bail!("The firmware does not know the JPEG stream any more"),
-            (ReplyStatus::Refused, Reason::SCREEN) => match self.screen_requested {
-                Some(since) if self.clock.now() - since < SCREEN_TIMEOUT => {}
-                Some(_) => bail!("The panel does not show its stream screen"),
-                None => {
+            (ReplyStatus::Refused, Reason::SCREEN) => {
+                if !self.screen_pending {
                     self.screen_left = true;
                     bail!("The panel left its stream screen: another program changed what it shows");
                 }
-            },
+                if self.clock.now() - self.screen_requested >= SCREEN_TIMEOUT {
+                    bail!("The panel does not show its stream screen");
+                }
+            }
             (ReplyStatus::Refused | ReplyStatus::NotStarted, reason) => bail!("The panel refused a frame: {reason}"),
-            // Only after a frame whose data did not arrive completely
-            (ReplyStatus::Busy, Reason::RECEIVING) => self.cancel(),
+            // It accepted a frame, but neither that nor the cancellation came through.
+            (ReplyStatus::Busy, Reason::RECEIVING) => self.write(&packet_cancel()),
             (ReplyStatus::Busy, reason) => debug!("Busy: {reason}"),
         }
-        Ok(Announced::Skipped)
+        Ok(false)
     }
 
     fn try_send(&mut self, frame: &[u8]) -> Result<bool> {
@@ -481,21 +580,24 @@ impl<L: PanelLink> JpegTransport<L> {
         self.poll()?;
         let start = self.clock.now();
         self.last_start = start;
+        // Never used twice, also when the frame is not accepted
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
-        if let Announced::Skipped = self.announce(seq)? {
+        if !self.announce(seq)? {
             return Ok(false);
         }
+        if std::mem::take(&mut self.screen_pending) {
+            self.rate.restart(self.clock.now());
+        }
+        self.in_flight.push_back(InFlight { seq, accepted: self.clock.now() });
+        self.newest_seq = seq;
+        self.newest = Newest::Unknown;
         let Some(link) = &mut self.link else { return Ok(false) };
         match link.write_bulk(&self.jpeg, DATA_TIMEOUT) {
             Ok(written) if written == self.jpeg.len() => {}
             Ok(written) => {
                 warn!("The panel took only {written} of {} bytes", self.jpeg.len());
-                self.silences += 1;
-                self.cancel();
-                if self.silences >= MAX_SILENCE {
-                    self.disconnected(LcdError::Panel("it does not take data".into()));
-                }
+                self.end_broken_transfer(seq)?;
                 return Ok(false);
             }
             Err(e) => {
@@ -503,13 +605,23 @@ impl<L: PanelLink> JpegTransport<L> {
                 return Ok(false);
             }
         }
-        let now = self.clock.now();
-        self.in_flight.push_back(InFlight { seq, sent: now });
-        self.newest_seq = seq;
-        self.newest = Newest::Unknown;
+        self.broken = 0;
         self.rate.sent += 1;
-        self.rate.transfer += now - start;
+        self.rate.transfer += self.clock.now() - start;
         Ok(true)
+    }
+
+    /// Makes sure that the panel does not wait for the rest of frame `seq` any more: it
+    /// would take the next frame's data for it.
+    fn end_broken_transfer(&mut self, seq: u16) -> Result<()> {
+        self.broken += 1;
+        self.write(&packet_cancel());
+        self.ask_state()?;
+        let open = self.in_flight.iter().any(|f| f.seq == seq);
+        if self.link.is_some() && (open || self.broken >= MAX_BROKEN) {
+            self.disconnected(LcdError::Panel("it does not take data".into()));
+        }
+        Ok(())
     }
 
     fn shown_fps(&self) -> f32 {
@@ -551,6 +663,7 @@ impl<L: PanelLink> FrameTransport for JpegTransport<L> {
         while self.link.is_some() && self.in_flight.len() >= MAX_IN_FLIGHT {
             waited = true;
             self.read(Duration::from_millis(50))?;
+            self.check_open()?;
         }
         self.rate.waited += u32::from(waited);
         if self.link.is_some() && self.rate.divisor > 1 {
@@ -592,7 +705,7 @@ impl<L: PanelLink> FrameTransport for JpegTransport<L> {
     }
 
     fn finish(&mut self) {
-        self.cancel();
+        self.write(&packet_cancel());
         // Leave alone what another program shows.
         if let (Some(link), false) = (&mut self.link, self.screen_left) {
             let _ = link.write_report(&protocol::packet_sync());
