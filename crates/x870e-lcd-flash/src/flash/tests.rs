@@ -309,11 +309,11 @@ fn sends_the_same_bytes_as_before() {
     let image: Vec<u8> = (0..x870e_lcd_patcher::EXPECTED_FW_SIZE).map(|i| (i % 253) as u8).collect();
     let bus = MockBus::normal();
     enter_update_mode(&bus).unwrap();
-    write_firmware(&bus, &image).unwrap();
+    write_firmware(&bus, &image, &Guard::new(), "written").unwrap();
     assert!(bus.sent() == sequence_before(&image, true));
 
     let bus = MockBus::update();
-    write_firmware(&bus, &image).unwrap();
+    write_firmware(&bus, &image, &Guard::new(), "written").unwrap();
     assert!(bus.sent() == sequence_before(&image, false));
 }
 
@@ -336,7 +336,7 @@ fn no_restart_after_an_error() {
     ];
     for fail in all {
         let bus = MockBus::update().with(|w| w.fail = Some(fail));
-        let error = text(write_firmware(&bus, &small_image()));
+        let error = text(write_firmware(&bus, &small_image(), &Guard::new(), "written"));
         assert!(!bus.commands().contains(&0x2f), "{fail:?}");
         assert!(error.contains("LEAVE THE POWER ON") && error.contains("--no-reboot"), "{fail:?}: {error}");
         // Nothing more is sent after a failed block
@@ -350,11 +350,11 @@ fn no_restart_after_an_error() {
 fn error_before_the_erase_changes_nothing() {
     for fail in [Fail::Silent(0x8c), Fail::Write(0x8c)] {
         let bus = MockBus::update().with(|w| w.fail = Some(fail));
-        assert!(text(write_firmware(&bus, &small_image())).contains("was not changed"));
+        assert!(text(write_firmware(&bus, &small_image(), &Guard::new(), "written")).contains("was not changed"));
         assert!(!bus.commands().contains(&0x20));
     }
     let bus = MockBus::update().with(|w| w.update_locked = true);
-    let error = text(write_firmware(&bus, &small_image()));
+    let error = text(write_firmware(&bus, &small_image(), &Guard::new(), "written"));
     assert!(error.contains("as root") && error.contains("permission denied"));
     assert!(bus.sent().is_empty());
 }
@@ -362,7 +362,7 @@ fn error_before_the_erase_changes_nothing() {
 #[test]
 fn unconfirmed_restart_is_explained() {
     let bus = MockBus::update().with(|w| w.fail = Some(Fail::Silent(0x2f)));
-    let error = text(write_firmware(&bus, &small_image()));
+    let error = text(write_firmware(&bus, &small_image(), &Guard::new(), "written"));
     assert!(error.contains("every block acknowledged") && error.contains("--no-reboot"));
     assert_eq!(bus.commands().iter().filter(|&&c| c == 0x2f).count(), 1);
 }
@@ -376,7 +376,7 @@ fn firmware_is_never_sent_without_a_single_panel_in_update_mode() {
         MockBus::update().with(|w| w.others = vec![UPDATE_PRODUCT_ID]),
         MockBus::update().with(|w| w.others = vec![GLACIAL_PRODUCT_ID]),
     ] {
-        assert!(write_firmware(&bus, &small_image()).is_err());
+        assert!(write_firmware(&bus, &small_image(), &Guard::new(), "written").is_err());
         assert!(bus.sent().is_empty());
     }
 }

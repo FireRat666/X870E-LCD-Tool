@@ -21,26 +21,33 @@
 //! the bootloader, where it can be flashed again.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
 
 mod confirm;
 mod device;
 mod flash;
+mod guard;
+mod guided;
 mod image;
 
 use confirm::{Console, Extreme, Terminal};
 use device::{Bus, UsbBus};
 use flash::{Panel, BULK_CHUNK_SIZE};
-use image::{Image, Policy};
+use guard::{say, Guard, Signal};
+use image::{Image, Kind, Policy};
 
 /// Shown for every custom image.
 const CUSTOM_WARNING: &str = "\
 WARNING: this is custom firmware. The checks found no reason why it cannot start, but they
 cannot prove that it starts. If it does not start and does not reach Update Mode by itself,
 USB cannot repair the panel, and the motherboard may have to go back to ASUS.";
+
+const WRITTEN: &str = "Stopped. The image is completely written, the panel starts it now.";
 
 #[derive(Parser, Debug)]
 #[command(name = "x870e-lcd-flash")]
@@ -76,33 +83,88 @@ struct Cli {
     /// be lost until ASUS repairs the board
     #[arg(long, requires = "allow_custom")]
     no_recovery_i_accept_the_risk: bool,
+
+    /// The official stock firmware 0109, the way back. Needed for every custom image
+    #[arg(long, value_name = "FILE")]
+    stock: Option<PathBuf>,
+
+    /// Flash custom firmware without testing afterwards that a crash ends in Update Mode
+    #[arg(long)]
+    skip_recovery_test: bool,
 }
 
-/// Reads and checks the image and shows what it is.
-fn load(cli: &Cli) -> Result<Image> {
+/// The images, all checked before anything is sent.
+struct Job {
+    image: Image,
+    stock: Option<Image>,
+    /// Flash, crash on purpose, flash again
+    guided: bool,
+}
+
+impl Job {
+    fn new(cli: &Cli, image: Image, stock: Option<Image>) -> Result<Self> {
+        if let Some(stock) = &stock {
+            ensure!(
+                stock.kind == Kind::Stock,
+                "--stock {}: this is not the official stock firmware 0109, but {}",
+                stock.name,
+                stock.kind.describe()
+            );
+        }
+        ensure!(
+            !image.kind.is_custom() || stock.is_some(),
+            "Custom firmware needs --stock FILE with the official firmware 0109 (ALDR4-S7R7-0109.bin), \
+             so that the way back is at hand. Nothing was sent"
+        );
+        let guided = image.kind == (Kind::Custom { recovery: true }) && !cli.skip_recovery_test;
+        Ok(Self { image, stock, guided })
+    }
+
+    fn plan(&self) -> String {
+        match &self.stock {
+            Some(stock) if self.guided => guided::plan(&stock.name),
+            _ => "The image is flashed once. The recovery is NOT tested.".into(),
+        }
+    }
+}
+
+/// Reads and checks the images.
+fn load(cli: &Cli) -> Result<Job> {
+    let read = |path: &Path, policy| {
+        let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        image::check(&path.display().to_string(), data, policy)
+            .with_context(|| format!("{} is refused", path.display()))
+    };
     let policy = Policy {
         allow_custom: cli.allow_custom,
         allow_no_recovery: cli.no_recovery_i_accept_the_risk,
     };
-    let data = fs::read(&cli.firmware)
-        .with_context(|| format!("Failed to read {}", cli.firmware.display()))?;
-    image::check(&cli.firmware.display().to_string(), data, policy)
+    let image = read(&cli.firmware, policy)?;
+    // Anything whole is let through here, because Job::new says clearly what it is instead of stock
+    let any = Policy { allow_custom: true, allow_no_recovery: true };
+    let stock = cli.stock.as_deref().map(|path| read(path, any)).transpose()?;
+    Job::new(cli, image, stock)
 }
 
 /// Asks the user, brings the panel into Update Mode where needed and writes the image.
-fn run(cli: &Cli, image: &Image, bus: &dyn Bus, console: &dyn Console) -> Result<()> {
+fn run(cli: &Cli, job: &Job, bus: &dyn Bus, console: &dyn Console, guard: &Guard) -> Result<()> {
     // Before the question, so that the owner of a Glacial is not asked at all
     flash::find_panel(bus)?;
-    confirm::confirm(console, image, cli.board)?;
-
-    if cli.catch {
-        flash::catch_update_mode(bus)?;
-        return flash::write_firmware(bus, &image.data);
+    confirm::confirm(console, &job.image, cli.board, &job.plan())?;
+    reach_update_mode(cli, bus)?;
+    match &job.stock {
+        Some(stock) if job.guided => guided::first_flash(bus, console, guard, &job.image, stock),
+        _ => flash::write_firmware(bus, &job.image.data, guard, WRITTEN),
     }
+}
 
+fn reach_update_mode(cli: &Cli, bus: &dyn Bus) -> Result<()> {
+    if cli.catch {
+        return flash::catch_update_mode(bus);
+    }
     // Again, because the answer can take long
     match flash::find_panel(bus)? {
-        Panel::Update => println!("The panel is already in Update Mode (0b05:1c82)."),
+        Panel::Update => say!("The panel is already in Update Mode (0b05:1c82)."),
         Panel::Normal if cli.no_reboot => {
             bail!("The panel is in normal mode, not in Update Mode: run again without --no-reboot")
         }
@@ -112,7 +174,27 @@ fn run(cli: &Cli, image: &Image, bus: &dyn Bus, console: &dyn Console) -> Result
         ),
         Panel::Unclear => bail!("More than one panel found. Nothing is sent, because it is not clear which one is meant"),
     }
-    flash::write_firmware(bus, &image.data)
+    Ok(())
+}
+
+/// Ends the program on Ctrl-C, but not while the firmware is being written.
+fn handle_ctrl_c(guard: Arc<Guard>) -> Result<()> {
+    ctrlc::set_handler(move || {
+        let mut stderr = std::io::stderr();
+        match guard.signal() {
+            Signal::Finish => {
+                let _ = writeln!(
+                    stderr,
+                    "\nNOT STOPPING NOW: a half-written firmware does not start. The flash is finished first. Leave the power on."
+                );
+            }
+            Signal::Exit(note) => {
+                let _ = writeln!(stderr, "\n{note}");
+                std::process::exit(130);
+            }
+        }
+    })
+    .context("cannot handle Ctrl-C")
 }
 
 /// Main entry point for the x870e-lcd-flash CLI utility.
@@ -120,16 +202,21 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
 
-    let image = load(&cli)?;
-    println!("{}", image.summary());
+    let job = load(&cli)?;
+    say!("{}", job.image.summary());
     if cli.dry_run {
-        println!(
+        if job.image.kind.is_custom() {
+            say!("\n{}\n", job.plan());
+        }
+        say!(
             "Dry run OK. Would flash {} x {BULK_CHUNK_SIZE}B bulk packets.",
-            image.data.len() / BULK_CHUNK_SIZE
+            job.image.data.len() / BULK_CHUNK_SIZE
         );
         return Ok(());
     }
-    run(&cli, &image, &UsbBus::new()?, &Terminal)
+    let guard = Arc::new(Guard::new());
+    handle_ctrl_c(guard.clone())?;
+    run(&cli, &job, &UsbBus::new()?, &Terminal, &guard)
 }
 
 #[cfg(test)]
@@ -138,14 +225,22 @@ mod tests {
     use confirm::tests::{image, MockConsole};
     use device::{EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID};
     use flash::tests::{sequence_before, MockBus};
-    use image::Kind;
+
+    fn job(options: &Cli, kind: Kind) -> Job {
+        Job::new(options, image(kind), Some(image(Kind::Stock))).unwrap()
+    }
+
+    fn go(options: &[&str], kind: Kind, bus: &MockBus, console: &MockConsole) -> Result<()> {
+        let cli = cli(options);
+        run(&cli, &job(&cli, kind), bus, console, &Guard::new())
+    }
 
     fn cli(options: &[&str]) -> Cli {
         Cli::try_parse_from(["x870e-lcd-flash", "x.bin"].iter().chain(options)).unwrap()
     }
 
     fn refused(options: &[&str], bus: &MockBus, console: &MockConsole) -> String {
-        let error = format!("{:#}", run(&cli(options), &image(Kind::Stock), bus, console).unwrap_err());
+        let error = format!("{:#}", go(options, Kind::Stock, bus, console).unwrap_err());
         assert!(bus.sent().is_empty(), "{error}");
         error
     }
@@ -154,13 +249,13 @@ mod tests {
     fn normal_flash() {
         let image = image(Kind::Patched);
         let bus = MockBus::normal();
-        run(&cli(&[]), &image, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        go(&[], Kind::Patched, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
         assert!(bus.sent() == sequence_before(&image.data, true));
 
         // In a script; and with a panel that is already in Update Mode
         for options in [&["--board", "x870e-extreme"][..], &["--board", "x870e-extreme", "--no-reboot"]] {
             let bus = MockBus::update();
-            run(&cli(options), &image, &bus, &MockConsole::no_terminal()).unwrap();
+            go(options, Kind::Patched, &bus, &MockConsole::no_terminal()).unwrap();
             assert!(bus.sent() == sequence_before(&image.data, false));
         }
     }
@@ -199,7 +294,7 @@ mod tests {
     fn catch_flashes_a_panel_that_appears_only_briefly() {
         let image = image(Kind::Stock);
         let bus = MockBus::default().with(|w| w.normal = vec![(4000, 4080), (9000, 9080)]);
-        run(&cli(&["--catch"]), &image, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        go(&["--catch"], Kind::Stock, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
         // One or more requests for Update Mode, then a normal flash
         let expected = sequence_before(&image.data, true);
         let sent = bus.sent();
@@ -215,6 +310,37 @@ mod tests {
         assert!(refused(&["--catch"], &bus, &MockConsole::no_terminal()).contains("--board"));
         assert!(bus.0.borrow().now.as_secs() == 0);
         assert!(Cli::try_parse_from(["x870e-lcd-flash", "x.bin", "--catch", "--no-reboot"]).is_err());
+    }
+
+    #[test]
+    fn custom_images_need_the_stock_file() {
+        let cli = cli(&["--allow-custom"]);
+        for recovery in [true, false] {
+            let custom = || image(Kind::Custom { recovery });
+            assert!(Job::new(&cli, custom(), None).err().unwrap().to_string().contains("--stock"));
+            for wrong in [Kind::Patched, Kind::Custom { recovery: true }] {
+                let error = Job::new(&cli, custom(), Some(image(wrong))).err().unwrap();
+                assert!(error.to_string().contains("not the official stock"));
+            }
+        }
+        assert!(Job::new(&cli, image(Kind::Patched), None).is_ok());
+    }
+
+    #[test]
+    fn only_images_with_the_marker_are_guided() {
+        let marked = Kind::Custom { recovery: true };
+        assert!(job(&cli(&[]), marked).guided);
+        assert!(!job(&cli(&["--skip-recovery-test"]), marked).guided);
+        assert!(!job(&cli(&[]), Kind::Custom { recovery: false }).guided);
+        assert!(!job(&cli(&[]), Kind::Stock).guided);
+        assert!(!job(&cli(&[]), Kind::Patched).guided);
+
+        // Without the test it is a flash like any other
+        let bus = MockBus::normal();
+        let console = MockConsole::new(&["EXTREME", "FLASH CUSTOM FIRMWARE AT MY OWN RISK"]);
+        go(&["--skip-recovery-test"], marked, &bus, &console).unwrap();
+        assert!(bus.sent() == sequence_before(&image(marked).data, true));
+        assert!(console.shown.borrow().contains("NOT tested"));
     }
 
     #[test]

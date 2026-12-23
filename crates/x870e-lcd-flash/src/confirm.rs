@@ -8,6 +8,7 @@ use crate::image::Image;
 
 const BOARD_WORD: &str = "EXTREME";
 const CUSTOM_PHRASE: &str = "FLASH CUSTOM FIRMWARE AT MY OWN RISK";
+const STOCK_PHRASE: &str = "FLASH STOCK";
 
 /// The only board this tool may be used with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +47,8 @@ impl Console for Terminal {
 }
 
 /// Returns only when the user has confirmed the board and, for custom firmware, the risk.
-pub fn confirm(console: &dyn Console, image: &Image, board: Option<Extreme>) -> Result<()> {
+/// The plan says what will happen with custom firmware.
+pub fn confirm(console: &dyn Console, image: &Image, board: Option<Extreme>, plan: &str) -> Result<()> {
     if board.is_none() {
         ensure!(
             console.interactive(),
@@ -73,7 +75,7 @@ pub fn confirm(console: &dyn Console, image: &Image, board: Option<Extreme>) -> 
             "Custom firmware must be confirmed by hand in a terminal. Nothing was sent"
         );
         let answer = console.ask(&format!(
-            "\n{}\n\nTo flash {} all the same, type\n  {CUSTOM_PHRASE}\n: ",
+            "\n{}\n\n{plan}\n\nTo flash {} all the same, type\n  {CUSTOM_PHRASE}\n: ",
             crate::CUSTOM_WARNING,
             image.name
         ))?;
@@ -82,6 +84,15 @@ pub fn confirm(console: &dyn Console, image: &Image, board: Option<Extreme>) -> 
         }
     }
     Ok(())
+}
+
+/// Offers to go back to stock at once.
+pub fn wants_stock(console: &dyn Console, stock: &str) -> Result<bool> {
+    let answer = console.ask(&format!(
+        "\nTo flash the stock firmware {stock} now, type\n  {STOCK_PHRASE}\n\
+         Anything else keeps the custom firmware: "
+    ))?;
+    Ok(answer.trim() == STOCK_PHRASE)
 }
 
 #[cfg(test)]
@@ -136,26 +147,26 @@ pub mod tests {
     fn board_must_be_typed() {
         for word in ["EXTREME\n", " extreme \r\n"] {
             let console = MockConsole::new(&[word]);
-            confirm(&console, &image(Kind::Patched), None).unwrap();
+            confirm(&console, &image(Kind::Patched), None, "PLAN").unwrap();
             let shown = console.shown.borrow();
             for text in ["some-file.bin", "ALDR4-S7R7-0109", "patched", "Glacial", "does not show which board"] {
                 assert!(shown.contains(text), "{text}");
             }
         }
         for word in ["", "\n", "y\n", "yes\n", "GLACIAL\n", "EXTREM\n", "NOT EXTREME\n"] {
-            assert!(confirm(&MockConsole::new(&[word]), &image(Kind::Stock), None).is_err(), "{word:?}");
+            assert!(confirm(&MockConsole::new(&[word]), &image(Kind::Stock), None, "PLAN").is_err(), "{word:?}");
         }
     }
 
     #[test]
     fn without_a_terminal_the_board_option_is_needed() {
         let console = MockConsole::no_terminal();
-        let error = confirm(&console, &image(Kind::Stock), None).unwrap_err().to_string();
+        let error = confirm(&console, &image(Kind::Stock), None, "PLAN").unwrap_err().to_string();
         assert!(error.contains("--board x870e-extreme"));
-        confirm(&console, &image(Kind::Stock), Some(Extreme)).unwrap();
-        confirm(&console, &image(Kind::Patched), Some(Extreme)).unwrap();
+        confirm(&console, &image(Kind::Stock), Some(Extreme), "PLAN").unwrap();
+        confirm(&console, &image(Kind::Patched), Some(Extreme), "PLAN").unwrap();
         // Never for custom firmware
-        assert!(confirm(&console, &image(CUSTOM), Some(Extreme)).is_err());
+        assert!(confirm(&console, &image(CUSTOM), Some(Extreme), "PLAN").is_err());
     }
 
     #[test]
@@ -169,8 +180,11 @@ pub mod tests {
             (Some(Extreme), vec!["yes"], false),
         ] {
             let console = MockConsole::new(&answers);
-            assert_eq!(confirm(&console, &image(CUSTOM), board).is_ok(), good, "{answers:?}");
-            assert!(console.shown.borrow().contains("cannot prove that it starts") || board.is_none());
+            assert_eq!(confirm(&console, &image(CUSTOM), board, "PLAN").is_ok(), good, "{answers:?}");
+            if board.is_some() || good {
+                let shown = console.shown.borrow();
+                assert!(shown.contains("cannot prove that it starts") && shown.contains("PLAN"));
+            }
         }
     }
 

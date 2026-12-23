@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use tracing::debug;
 
 use crate::device::{Bus, Link, EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID, UPDATE_PRODUCT_ID};
+use crate::guard::{say, Guard};
 
 const PACKET_LEN: usize = 65;
 type Packet = [u8; PACKET_LEN];
@@ -31,6 +32,9 @@ const CATCH_TIME: Duration = Duration::from_secs(5 * 60);
 const CATCH_POLL: Duration = Duration::from_millis(2);
 /// Time after which the request for Update Mode is repeated.
 const CATCH_REPEAT: Duration = Duration::from_millis(20);
+
+/// Longer than the firmware waits before it crashes, because each request starts that again.
+const CRASH_ANSWER: Duration = Duration::from_secs(3);
 
 const AFTER_ERASE: &str = "\
 FLASHING FAILED after the erase command. The firmware of the panel is incomplete now.
@@ -79,7 +83,7 @@ pub fn find_panel(bus: &dyn Bus) -> Result<Panel> {
     "The panel of a ROG Crosshair X870E GLACIAL (0b05:1d93) is connected. This tool is only for the \
      ROG Crosshair X870E Extreme, nothing is sent"
 )]
-struct GlacialFound;
+pub struct GlacialFound;
 
 /// Sends an HID command and waits for an ACK with the given prefix.
 fn command(bus: &dyn Bus, link: &dyn Link, packet: &Packet, ack: &[u8], timeout: Duration) -> Result<Packet> {
@@ -151,15 +155,72 @@ fn rep_announce(size: u32) -> Packet {
     p
 }
 
+/// Asks an image on trial to crash on purpose: ec 10 "Crash!". Same frame as "DevRst" in
+/// normal mode.
+fn rep_crash() -> Packet {
+    packet(b"\x10Crash!")
+}
+
+/// The answer of a custom firmware to the request to crash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashAnswer {
+    Accepted,
+    Refused(u8),
+    /// No answer, but the firmware may have got the request. What the panel does next decides.
+    Silent,
+}
+
+/// Asks the running firmware to crash on purpose. An error means that
+/// the panel could not even be opened.
+pub fn request_crash(bus: &dyn Bus) -> Result<CrashAnswer> {
+    let start = bus.now();
+    let mut sent = false;
+    let mut problem = None;
+    while bus.now() - start < Duration::from_secs(10) {
+        // Its access rights may come a moment after the device
+        let link = match bus.open_normal() {
+            Ok(link) => link,
+            Err(e) => {
+                if sent {
+                    break;
+                }
+                problem = Some(e);
+                bus.sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        match command(bus, link.as_ref(), &rep_crash(), &[REPORT_ID, 0x10], CRASH_ANSWER) {
+            Ok(answer) if answer[2] == 0 => return Ok(CrashAnswer::Accepted),
+            // After a first request without an answer this is not a clear no
+            Ok(answer) if !sent => return Ok(CrashAnswer::Refused(answer[2])),
+            Ok(_) => break,
+            Err(e) => {
+                debug!("request to crash: {e:#}");
+                sent = true;
+                problem = Some(e);
+            }
+        }
+    }
+    match problem {
+        Some(e) if !sent => Err(e).context("the request for the recovery test could not be sent"),
+        _ => Ok(CrashAnswer::Silent),
+    }
+}
+
 /// Verify and restart: ec 2f "DevRst".
 fn rep_devrst() -> Packet {
     packet(b"\x2fDevRst")
 }
 
+/// Gives a panel that has just appeared a moment.
+pub fn settle(bus: &dyn Bus) {
+    bus.sleep(SETTLE);
+}
+
 /// Asks a running panel to restart in Update Mode, once, and waits until it is there.
 pub fn enter_update_mode(bus: &dyn Bus) -> Result<()> {
     let link = bus.open_normal().context("cannot open the panel")?;
-    println!("[0/5] Entering bootloader (ec 10 aa 41 53 55 53 aa)...");
+    say!("[0/5] Entering bootloader (ec 10 aa 41 53 55 53 aa)...");
     link.write(&rep_enter_bootloader())?;
 
     // The ACK ec 10 is not needed: the panel may be gone before it is read
@@ -179,7 +240,7 @@ pub fn enter_update_mode(bus: &dyn Bus) -> Result<()> {
         bus.sleep(Duration::from_millis(100));
         if find_panel(bus)? == Panel::Update {
             bus.sleep(SETTLE);
-            println!("      panel is in Update Mode (0x{UPDATE_PRODUCT_ID:04x})");
+            say!("      panel is in Update Mode (0x{UPDATE_PRODUCT_ID:04x})");
             return Ok(());
         }
     }
@@ -193,7 +254,7 @@ pub fn enter_update_mode(bus: &dyn Bus) -> Result<()> {
 /// can be reached. The request is repeated until the panel is in Update Mode, because one
 /// that comes too early or too late in the short life of the firmware is lost.
 pub fn catch_update_mode(bus: &dyn Bus) -> Result<()> {
-    println!("Waiting up to {} minutes for the panel. It can be switched off and on now.", CATCH_TIME.as_secs() / 60);
+    say!("Waiting up to {} minutes for the panel. It can be switched off and on now.", CATCH_TIME.as_secs() / 60);
     let start = bus.now();
     let mut link: Option<Box<dyn Link>> = None;
     let mut visible = false;
@@ -214,7 +275,7 @@ pub fn catch_update_mode(bus: &dyn Bus) -> Result<()> {
         if panel == Panel::Update {
             bus.sleep(SETTLE);
             if matches!(find_panel(bus), Ok(Panel::Update)) {
-                println!("      panel is in Update Mode (0x{UPDATE_PRODUCT_ID:04x}) after {requests} request(s)");
+                say!("      panel is in Update Mode (0x{UPDATE_PRODUCT_ID:04x}) after {requests} request(s)");
                 return Ok(());
             }
             continue;
@@ -229,7 +290,7 @@ pub fn catch_update_mode(bus: &dyn Bus) -> Result<()> {
         if !visible {
             visible = true;
             seen += 1;
-            println!("      panel seen ({seen})");
+            say!("      panel seen ({seen})");
         }
         if link.is_none() {
             match bus.open_normal() {
@@ -272,17 +333,25 @@ pub fn catch_update_mode(bus: &dyn Bus) -> Result<()> {
 
 /// Writes the image. DevRst is sent only after every block was acknowledged; after any
 /// error the panel is left in the bootloader, because that is where it can be repaired.
-pub fn write_firmware(bus: &dyn Bus, image: &[u8]) -> Result<()> {
+/// The note is shown when the user breaks off after the image is written.
+pub fn write_firmware(bus: &dyn Bus, image: &[u8], guard: &Guard, note: &'static str) -> Result<()> {
     ensure!(!image.is_empty() && image.len() % BULK_CHUNK_SIZE == 0, "wrong image size");
 
     let link = prepare(bus).context(NOTHING_ERASED)?;
     let link = link.as_ref();
+    guard.begin_write()?;
+    let result = write_and_restart(bus, link, image);
+    guard.end_write(if result.is_ok() { note } else { AFTER_ERASE });
+    result
+}
+
+fn write_and_restart(bus: &dyn Bus, link: &dyn Link, image: &[u8]) -> Result<()> {
     write_blocks(bus, link, image).context(AFTER_ERASE)?;
 
-    println!("[5/5] DevRst (ec 2f)...");
+    say!("[5/5] DevRst (ec 2f)...");
     command(bus, link, &rep_devrst(), &[REPORT_ID, 0x2f, 0x00], Duration::from_secs(5))
         .context(DEVRST_FAILED)?;
-    println!("\nDONE. Panel is rebooting into the new firmware.");
+    say!("\nDONE. Panel is rebooting into the new firmware.");
     Ok(())
 }
 
@@ -301,30 +370,30 @@ fn prepare(bus: &dyn Bus) -> Result<Box<dyn Link>> {
         }
     };
 
-    println!("[1/5] Info probe (ec 8c)...");
+    say!("[1/5] Info probe (ec 8c)...");
     let ack = command(bus, link.as_ref(), &rep_info(), &[REPORT_ID, 0x0c, 0x00], Duration::from_secs(5))?;
-    println!("      flash info: {:02x?}", &ack[2..18]);
+    say!("      flash info: {:02x?}", &ack[2..18]);
     Ok(link)
 }
 
 fn write_blocks(bus: &dyn Bus, link: &dyn Link, image: &[u8]) -> Result<()> {
     let size = image.len() as u32;
-    println!("[2/5] Erase/prepare (ec 20): size=0x{size:x}. Do not interrupt from here on.");
+    say!("[2/5] Erase/prepare (ec 20): size=0x{size:x}. Do not interrupt from here on.");
     let start = bus.now();
     command(bus, link, &rep_erase(size), &[REPORT_ID, 0x20, 0x00], Duration::from_secs(10))?;
-    println!("      accepted in {:.2}s", (bus.now() - start).as_secs_f32());
+    say!("      accepted in {:.2}s", (bus.now() - start).as_secs_f32());
 
-    println!("[3/5] Announce (ec 7f 01): size=0x{size:x}");
+    say!("[3/5] Announce (ec 7f 01): size=0x{size:x}");
     let ack = command(bus, link, &rep_announce(size), &[REPORT_ID, 0x7f, 0x00], Duration::from_secs(10))?;
     let chunk = u32::from_le_bytes(ack[3..7].try_into().unwrap()) as usize;
-    println!("      device accepted, chunk size = {chunk} bytes");
+    say!("      device accepted, chunk size = {chunk} bytes");
     ensure!(
         chunk == BULK_CHUNK_SIZE,
         "device reported unexpected chunk size {chunk} (expected {BULK_CHUNK_SIZE})"
     );
 
     let packets = image.len() / chunk;
-    println!("[4/5] Flashing {packets} x {chunk}B packets via bulk EP 0x02...");
+    say!("[4/5] Flashing {packets} x {chunk}B packets via bulk EP 0x02...");
     let start = bus.now();
     for (i, data) in image.chunks_exact(chunk).enumerate() {
         let sent = link
@@ -335,14 +404,14 @@ fn write_blocks(bus: &dyn Bus, link: &dyn Link, image: &[u8]) -> Result<()> {
         if i % 64 == 0 || i == packets - 1 {
             let done = i + 1;
             let elapsed = (bus.now() - start).as_secs_f32();
-            println!(
+            say!(
                 "      {done}/{packets} ({:5.1}%)  {elapsed:6.1}s elapsed  ETA {:5.1}s",
                 100.0 * done as f32 / packets as f32,
                 elapsed / done as f32 * (packets - done) as f32
             );
         }
     }
-    println!("      done in {:.1}s", (bus.now() - start).as_secs_f32());
+    say!("      done in {:.1}s", (bus.now() - start).as_secs_f32());
     Ok(())
 }
 
