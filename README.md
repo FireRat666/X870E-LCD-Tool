@@ -453,6 +453,36 @@ The tool is only for the **ROG Crosshair X870E Extreme**. It asks which motherbo
 
 **These checks cannot prove that an image starts.** They only find some images that surely do not. `--no-recovery-i-accept-the-risk` also allows an image without the marker. If such an image does not start, the panel may be lost until ASUS repairs the board.
 
+Every custom image needs `--stock FILE` with the official firmware 0109. The file is checked before anything is sent, so that the way back is at hand.
+
+#### First flash of the custom firmware
+
+After each flash, firmware with the recovery marker is **on trial**: its first instructions leave a request for Update Mode, and only after 60 seconds of working USB is it taken back. If the image crashes before that, the panel should come back in Update Mode, where it can be flashed again. Whether the bootloader of your panel does this can only be found out by trying, so the tool tries it with an image that works:
+
+```bash
+# Look at the plan first, nothing is sent
+./target/release/x870e-lcd-flash custom.bin --allow-custom --stock ALDR4-S7R7-0109.bin --dry-run
+sudo ./target/release/x870e-lcd-flash custom.bin --allow-custom --stock ALDR4-S7R7-0109.bin
+```
+
+Before you start: stop all programs that use the panel (GUI, telemetry service, streaming), switch off automatic suspend, and leave the power on until the tool is done.
+
+1. The image is flashed and the panel starts it (up to 30 s after the flash).
+2. The tool tells the firmware at once to crash on purpose. The panel goes dark and must appear as `0b05:1c82` (up to 40 s). Then the recovery is **proven on this panel**.
+3. The same image is flashed again, without a new question.
+4. The tool watches the panel for 75 s. Leave PC and panel alone for two minutes.
+
+| The tool says | What it means |
+|---|---|
+| `RECOVERY PROVEN ON THIS PANEL` | An image that crashes during its trial can be repaired over USB. An image that the bootloader cannot even start is not covered |
+| `THE IMAGE FAILED ITS TRIAL` | The image is bad, but the panel is in Update Mode. Flash stock with `--no-reboot` |
+| `THE RECOVERY DOES NOT WORK ON THIS BOARD` | The panel works now, but a bad image could not be repaired. Type `FLASH STOCK` to go back at once, and do not try other custom images |
+| `THE RECOVERY IS NOT PROVEN` | The panel did not restart after the request to crash. Treat it like the case above |
+| The firmware refused the test | The image has already proven itself on this panel, or it is an older build without the test |
+| The panel did not appear within 4 minutes | Leave the power on and run the tool with the stock file and `--catch` |
+
+Ctrl-C or a closed terminal does not stop a flash that is being written: the tool finishes it first. `--skip-recovery-test` flashes once, without steps 2 to 4.
+
 ---
 
 ## ⚠️ Emergency Recovery (Restoring the LCD)
