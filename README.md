@@ -251,6 +251,8 @@ stores such files but never shows them, so the commands stop with a message ther
 ./target/release/x870e-lcd animation show --slot 0
 # Behind the hardware monitor, and back to the built-in video
 ./target/release/x870e-lcd animation background --slot 0 --layout triple --theme 2
+# A custom image, also one stored with set-image (the first builds of the custom firmware refuse those)
+./target/release/x870e-lcd animation background --image --slot 1
 ./target/release/x870e-lcd animation background --off
 # At the start and on standby
 ./target/release/x870e-lcd animation startup --running 0 --standby off

@@ -239,3 +239,20 @@ fn the_first_builds_without_a_counter_still_work() {
     assert_eq!(panel.show(1, &mut go).unwrap().frames, 5);
     assert!(panel.show(30, &mut go).unwrap_err().to_string().contains("no file"));
 }
+
+#[test]
+fn an_image_from_set_image_can_be_the_background() {
+    let slot = Slot::jpeg(4);
+    let mut stored = jpeg(5);
+    stored.resize(stored.len().next_multiple_of(BULK_CHUNK_SIZE), 0);
+    for first_build in [false, true] {
+        let mut model = PanelModel::new(|m| m.first_build = first_build);
+        *model.file(slot) = Some(stored.clone());
+        let shown = Animations::connect(&mut model).unwrap().set_background(slot, LOOK, true, &mut go);
+        match shown {
+            Ok(_) => assert!(!first_build),
+            Err(e) => assert!(first_build && e.to_string().contains("animation upload"), "{e}"),
+        }
+        assert_eq!(model.saved.is_some(), !first_build);
+    }
+}

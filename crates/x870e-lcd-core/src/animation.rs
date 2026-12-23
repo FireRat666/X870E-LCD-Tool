@@ -225,6 +225,12 @@ impl State {
     pub fn why(&self) -> String {
         let frame = self.detail >> 8;
         match self.reason {
+            // Newer builds ignore the zeros that fill up the last block of an upload.
+            Reason::FRAME if self.slot.kind == FileKind::Jpeg && self.detail as u8 == JpegProblem::End.code() => {
+                "the JPEG's end is missing, or something follows it. The first builds of the custom firmware \
+                 refuse images from \"set-image\" for this: update it, or store the image with \"animation upload\""
+                    .to_string()
+            }
             Reason::FRAME => {
                 format!("{} (frame {frame}: {})", self.reason, JpegProblem::describe(self.detail as u8))
             }

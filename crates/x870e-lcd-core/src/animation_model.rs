@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::animation::{FileKind, Reason, Slot, VERSION};
-use crate::animation_file::{check, Limits};
+use crate::animation_file::{check, JpegProblem, Limits};
 use crate::device::LcdError;
 use crate::jpeg_stream::{PanelLink, Report, ReportLink};
 use crate::protocol::{BULK_CHUNK_SIZE, CUSTOM_SLOT_COUNT, PACKET_LEN};
@@ -182,6 +182,9 @@ impl PanelModel {
                 load.loaded = (load.loaded + self.load_piece).min(load.data.len());
             }
             1 => load.state = 2,
+            2 if self.first_build && load.data.starts_with(&[0xff, 0xd8]) && load.data.ends_with(&[0]) => {
+                (load.state, load.reason, load.detail) = (4, Reason::FRAME.0, JpegProblem::End.code().into());
+            }
             2 => match check(&load.data, &self.limits) {
                 Ok(info) => {
                     load.state = 3;

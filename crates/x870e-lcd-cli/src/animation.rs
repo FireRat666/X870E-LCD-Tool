@@ -87,7 +87,7 @@ pub enum AnimationCommands {
         #[arg(short, long, value_parser = parse_slot, required_unless_present = "off")]
         slot: Option<u8>,
 
-        /// The slot is one of the custom images
+        /// The slot is one of the custom images, also one uploaded with "set-image"
         #[arg(long)]
         image: bool,
 

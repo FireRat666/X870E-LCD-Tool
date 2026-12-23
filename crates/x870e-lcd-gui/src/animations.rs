@@ -433,6 +433,10 @@ impl App {
             if filled && no_file.is_none() {
                 note(ui, "This replaces the file in the slot.", style::AMBER);
             }
+            if slot.kind == FileKind::Jpeg {
+                hint(ui, "Images uploaded in the Images tab can be shown behind the monitor too. Only the first builds \
+                          of the custom firmware refuse them.");
+            }
             row(ui, "Show slot", |ui| {
                 let empty = blocked.or((!filled).then_some("The slot is empty"));
                 let text = if self.own.behind { "Show behind the monitor" } else { "Show full screen" };

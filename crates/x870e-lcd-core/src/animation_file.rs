@@ -214,7 +214,20 @@ fn is(data: &[u8], at: usize, name: &[u8; 4]) -> bool {
     data.get(at..at + 4) == Some(name)
 }
 
+/// Most zeros behind a picture that the panel ignores
+const MAX_PADDING: usize = BULK_CHUNK_SIZE - 1;
+
+/// `WithoutPadding` of the firmware: a picture without the zeros that fill up its last block,
+/// as `set-image` stores it. With more zeros or anything else behind it, it stays as it is.
+fn without_padding(jpeg: &[u8]) -> &[u8] {
+    let zeros = jpeg.iter().rev().take(MAX_PADDING).take_while(|b| **b == 0).count();
+    let picture = &jpeg[..jpeg.len() - zeros];
+    if picture.ends_with(&[0xff, 0xd9]) { picture } else { jpeg }
+}
+
+/// A JPEG for the background of the monitor. Up to 4095 zeros may follow it.
 pub fn check_picture(data: &[u8], limits: &Limits) -> Result<FileInfo, FileError> {
+    let data = without_padding(data);
     let size = padded_picture_length(data.len());
     let limit = limits.max_frame.min(limits.max_file.saturating_sub(4096 + 32));
     if size > limit {
@@ -463,9 +476,10 @@ pub fn check_jpeg(data: &[u8]) -> Result<(), JpegProblem> {
 /// The file as it is sent: whole blocks.
 ///
 /// The panel stores what it gets, also what fills up the last block. That does no harm behind
-/// an AVI, whose header has its length, but a JPEG must end with its end marker. So a picture
-/// gets a comment of the right length in its headers.
+/// an AVI, whose header has its length. Behind a JPEG the first builds of the custom firmware
+/// refuse zeros, so a picture gets a comment of the right length in its headers instead.
 pub fn pad(data: &[u8], kind: FileKind) -> Vec<u8> {
+    let data = if kind == FileKind::Jpeg { without_padding(data) } else { data };
     let mut padded = data.to_vec();
     match kind {
         FileKind::Avi => padded.resize(data.len().next_multiple_of(BULK_CHUNK_SIZE), 0),
@@ -644,6 +658,25 @@ pub(crate) mod tests {
         let padded = pad(&avi(), FileKind::Avi);
         assert_eq!(padded.len() % BULK_CHUNK_SIZE, 0);
         assert_eq!(check(&padded, &Limits::default()).unwrap().frames, 3);
+    }
+
+    #[test]
+    fn zeros_behind_a_picture_are_ignored() {
+        let limits = Limits::default();
+        let good = jpeg(3);
+        let with = |zeros: usize| [&good[..], &vec![0; zeros]].concat();
+        for zeros in [0, 1, 2, 4094, 4095] {
+            assert_eq!(check(&with(zeros), &limits), check(&good, &limits), "{zeros}");
+            assert_eq!(pad(&with(zeros), FileKind::Jpeg), pad(&good, FileKind::Jpeg));
+        }
+        let end = Err(FileError::Picture(JpegProblem::End));
+        assert_eq!(check(&with(4096), &limits), end);
+        let mut other = with(100);
+        other[good.len() + 50] = 1;
+        assert_eq!(check(&other, &limits), end);
+        assert!(check(&[0; 5000], &limits).is_err() && without_padding(&[]).is_empty());
+        // Only behind a whole picture, not behind a frame of a video
+        assert_eq!(fails(&build_avi(&[with(1)], 66_667)), FileError::Frame { frame: 0, problem: JpegProblem::End });
     }
 
     #[test]
