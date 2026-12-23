@@ -33,8 +33,9 @@ const FILE_CLOSE: u8 = 0xff;
 /// Between two looks at the state
 const POLL: Duration = Duration::from_millis(200);
 /// The panel changes its screen some time after the command. Until then the state is still
-/// about the file before, even if that was in the same slot.
-const SETTLE: Duration = Duration::from_millis(600);
+/// about the file before, even if that was in the same slot. A new number in `loads` shows the
+/// change. Without one, as from the first builds, the state counts after so many looks.
+const SETTLED: u32 = 3;
 /// Looks without any progress before the tool gives up
 const PATIENCE: u32 = 40;
 
@@ -186,6 +187,8 @@ pub struct State {
     pub choice: Choice,
     /// The saved choice is not used because the last start ended with it.
     pub blocked: bool,
+    /// One more with every load that begins, modulo 256. The first builds always send 0.
+    pub loads: u8,
 }
 
 impl State {
@@ -214,6 +217,7 @@ impl State {
                 standby: (r[37] == 1).then_some(r[38]),
             },
             blocked: r[39] != 0,
+            loads: r[40],
         }
     }
 
@@ -402,6 +406,8 @@ fn wait_event(link: &mut dyn ReportLink, seconds: u32, fits: impl Fn(&Report) ->
 pub struct Animations<'a> {
     link: &'a mut dyn PanelLink,
     pub capabilities: Capabilities,
+    /// The last uploaded file and `loads` from before, until it was shown
+    uploaded: Option<(Slot, u8)>,
 }
 
 impl<'a> Animations<'a> {
@@ -428,7 +434,7 @@ impl<'a> Animations<'a> {
         if capabilities.version != VERSION || size != (PANEL_WIDTH, PANEL_HEIGHT) {
             return Err(AnimationError::Version(capabilities.version));
         }
-        Ok(Self { link, capabilities })
+        Ok(Self { link, capabilities, uploaded: None })
     }
 
     /// Nothing can be played if the memory did not pass its check.
@@ -493,6 +499,7 @@ impl<'a> Animations<'a> {
         if !step(Step::Uploading { done: 0, total: data.len() }) {
             return Err(AnimationError::Cancelled);
         }
+        let loads = self.state()?.loads;
         command(self.link, &packet_select(slot), "select the slot")?;
         self.file_operation(FILE_OPEN, "open")?;
         let sent = self.send(&data, step);
@@ -502,6 +509,7 @@ impl<'a> Animations<'a> {
             let _ = self.file_operation(FILE_DELETE, "delete");
             return Err(e);
         }
+        self.uploaded = Some((slot, loads));
         Ok(info)
     }
 
@@ -540,8 +548,9 @@ impl<'a> Animations<'a> {
     pub fn show(&mut self, slot: u8, step: OnStep) -> Result<State> {
         check_slot(slot)?;
         self.check_possible()?;
+        let loads = self.state()?.loads;
         command(self.link, &packet_show(slot), "show the animation")?;
-        self.wait_ready(Slot::avi(slot), step)
+        self.wait_ready(Slot::avi(slot), loads, step)
     }
 
     /// Shows an uploaded file behind the hardware monitor, whose screen it switches to, and
@@ -556,11 +565,11 @@ impl<'a> Animations<'a> {
     ) -> Result<State> {
         check_slot(slot.number)?;
         self.check_possible()?;
-        let before = self.state()?.choice.background;
+        let State { choice: Choice { background: before, .. }, loads, .. } = self.state()?;
         command(self.link, &packet_background(Some(slot), false), "use this background")?;
         let shown = command(self.link, &packet_hw_layout(layout, theme), "set the monitor's layout")
             .and_then(|_| command(self.link, &packet_set_mode(DisplayMode::HardwareMonitor), "show the monitor"))
-            .and_then(|_| self.wait_ready(slot, step));
+            .and_then(|_| self.wait_ready(slot, loads, step));
         if shown.is_err() {
             let _ = command(self.link, &packet_background(before, false), "use the background from before");
         } else if save {
@@ -593,30 +602,43 @@ impl<'a> Animations<'a> {
         command(self.link, &packet_power(running, standby, save), "use these animations").map(|_| ())
     }
 
-    /// Follows the state until the file is ready or refused.
-    fn wait_ready(&mut self, slot: Slot, step: OnStep) -> Result<State> {
-        pause(self.link, SETTLE)?;
+    /// Follows the state until the file is ready or refused. `loads` is from before the command.
+    fn wait_ready(&mut self, slot: Slot, loads: u8, step: OnStep) -> Result<State> {
+        // The panel may have loaded an uploaded file by itself before the command.
+        let uploaded = self.uploaded.filter(|(file, _)| *file == slot);
+        let before = uploaded.map_or(loads, |(_, loads)| loads);
         let mut last = None;
         let mut same = 0;
+        let mut looks = 0;
         loop {
             let state = self.state()?;
-            if state.slot == slot {
+            let began = state.loads != before;
+            let settled = looks >= SETTLED;
+            looks += 1;
+            // Without a counter only the time tells.
+            let current = state.slot == slot && (began || (state.loads == 0 && settled));
+            // A file that is still in the panel's memory is not loaded again, unless it is new.
+            let kept = state.slot == slot && settled && uploaded.is_none();
+            if current || kept {
                 match state.load {
-                    LoadState::Ready => return Ok(state),
+                    LoadState::Ready => {
+                        self.uploaded = self.uploaded.filter(|(file, _)| *file != slot);
+                        return Ok(state);
+                    }
                     // The panel tries again by itself when the storage is free.
-                    LoadState::Failed if state.reason != Reason::STORAGE_BUSY => {
+                    LoadState::Failed if current && state.reason != Reason::STORAGE_BUSY => {
                         return Err(AnimationError::NotShown(slot, state.why()));
                     }
                     _ => {}
                 }
             }
-            let now = (state.slot, state.load, state.loaded);
+            let now = (state.slot, state.load, state.loaded, state.loads);
             same = if last == Some(now) { same + 1 } else { 0 };
             last = Some(now);
             if same >= PATIENCE {
                 return Err(AnimationError::NotLoaded(slot));
             }
-            let (done, total) = if state.slot == slot { (state.loaded, state.size) } else { (0, 0) };
+            let (done, total) = if current { (state.loaded, state.size) } else { (0, 0) };
             if !step(Step::Loading { done, total }) {
                 return Err(AnimationError::Cancelled);
             }

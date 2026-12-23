@@ -30,11 +30,11 @@ fn the_state_is_read() {
     r[..4].copy_from_slice(&[0xec, 0x7c, 0, 1]);
     r[4..12].copy_from_slice(&[4, 0, 9, 0x17, 0xff, 2, 0, 0]);
     r[12..16].copy_from_slice(&1_000_000u32.to_le_bytes());
-    r[32..40].copy_from_slice(&[1, 1, 5, 0, 0, 1, 7, 1]);
+    r[32..41].copy_from_slice(&[1, 1, 5, 0, 0, 1, 7, 1, 200]);
     let state = State::parse(&r);
     assert_eq!((state.load, state.slot), (LoadState::Failed, Slot::avi(9)));
     let choice = Choice { background: Some(Slot::jpeg(5)), running: None, standby: Some(7) };
-    assert_eq!((state.choice, state.blocked), (choice, true));
+    assert_eq!((state.choice, state.blocked, state.loads), (choice, true, 200));
     assert_eq!(
         state.to_string(),
         "animation slot 9 cannot be shown: the panel's decoder cannot take a frame (frame 2: the JPEG's colours are not 4:2:0)"
@@ -183,6 +183,59 @@ fn loading_is_followed_and_has_an_end() {
     assert!(done.len() > 3 && done.is_sorted());
     // It stands still: give up instead of waiting for ever.
     model.load_piece = 0;
+    *model.file(Slot::avi(1)) = Some(avi());
     let error = Animations::connect(&mut model).unwrap().show(1, &mut go).unwrap_err();
     assert!(matches!(error, AnimationError::NotLoaded(slot) if slot == Slot::avi(1)));
+}
+
+/// A video that differs from `avi()` in its number of frames
+fn other_avi() -> Vec<u8> {
+    crate::animation_file::build_avi(&vec![jpeg(8); 5], 66_667)
+}
+
+#[test]
+fn the_state_of_the_file_before_is_not_taken_for_the_new_one() {
+    // The panel changes its screen long after the command, and the old file was in the same slot.
+    for loads_before in [0, 1, 255] {
+        let mut model = PanelModel::new(|m| m.late = 10);
+        *model.file(Slot::avi(1)) = Some(avi());
+        let mut panel = Animations::connect(&mut model).unwrap();
+        panel.show(1, &mut go).unwrap();
+        for _ in 0..loads_before {
+            // Every failure counts too.
+            assert!(panel.show(30, &mut go).is_err());
+        }
+        assert_eq!(panel.show(1, &mut go).unwrap().frames, 3);
+        panel.upload(Slot::avi(1), &other_avi(), &mut go).unwrap();
+        assert_eq!(panel.show(1, &mut go).unwrap().frames, 5, "{loads_before}");
+    }
+}
+
+#[test]
+fn a_file_in_the_panels_memory_is_shown_without_a_load() {
+    let mut model = PanelModel::new(|_| {});
+    *model.file(Slot::avi(1)) = Some(avi());
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let loads = panel.show(1, &mut go).unwrap().loads;
+    assert_eq!(loads, 1);
+    assert_eq!(panel.show(1, &mut go).unwrap().loads, loads);
+}
+
+#[test]
+fn a_busy_storage_is_not_the_last_word() {
+    let mut model = PanelModel::new(|m| m.busy_loads = 2);
+    *model.file(Slot::avi(1)) = Some(avi());
+    let state = Animations::connect(&mut model).unwrap().show(1, &mut go).unwrap();
+    assert_eq!((state.load, state.loads), (LoadState::Ready, 3));
+}
+
+#[test]
+fn the_first_builds_without_a_counter_still_work() {
+    let mut model = PanelModel::new(|m| m.first_build = true);
+    let mut panel = Animations::connect(&mut model).unwrap();
+    panel.upload(Slot::avi(1), &avi(), &mut go).unwrap();
+    assert_eq!(panel.show(1, &mut go).unwrap().loads, 0);
+    panel.upload(Slot::avi(1), &other_avi(), &mut go).unwrap();
+    assert_eq!(panel.show(1, &mut go).unwrap().frames, 5);
+    assert!(panel.show(30, &mut go).unwrap_err().to_string().contains("no file"));
 }

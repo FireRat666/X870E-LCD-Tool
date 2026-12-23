@@ -33,6 +33,8 @@ struct Load {
 pub struct PanelModel {
     /// Stock firmware does not know command `7C`.
     pub custom: bool,
+    /// The first builds do not count loads and refuse a picture with zeros behind it.
+    pub first_build: bool,
     pub limits: Limits,
     /// The external memory did not pass its check.
     pub memory_ok: bool,
@@ -46,6 +48,10 @@ pub struct PanelModel {
     pub longest_wait: Duration,
     /// The decoder gives up while it plays this slot.
     pub undecodable: Option<Slot>,
+    /// So many loads find the storage busy. The panel tries again by itself.
+    pub busy_loads: u32,
+    /// How many questions about the state come before it changes its screen
+    pub late: u32,
     /// The USB connection ends after so many blocks.
     pub unplug_after: Option<usize>,
     /// Background (on, type, slot), S0 (on, slot), S5 (on, slot), as command `7C` has them
@@ -60,6 +66,11 @@ pub struct PanelModel {
     selected: Option<Slot>,
     upload: Option<Upload>,
     load: Load,
+    /// Starts of a load, as the state tells it
+    loads: u8,
+    files_changed: bool,
+    /// A file to load, and the questions about the state until then
+    coming: Option<(Slot, u32)>,
     blocks: usize,
     reports: VecDeque<Report>,
 }
@@ -68,6 +79,7 @@ impl PanelModel {
     pub fn new(change: impl FnOnce(&mut Self)) -> Self {
         let mut model = Self {
             custom: true,
+            first_build: false,
             limits: Limits::default(),
             memory_ok: true,
             total: 32_000_000,
@@ -76,6 +88,8 @@ impl PanelModel {
             block_time: Duration::ZERO,
             longest_wait: Duration::ZERO,
             undecodable: None,
+            busy_loads: 0,
+            late: 1,
             unplug_after: None,
             choice: [0; 7],
             saved: None,
@@ -85,6 +99,9 @@ impl PanelModel {
             selected: None,
             upload: None,
             load: Load::default(),
+            loads: 0,
+            files_changed: false,
+            coming: None,
             blocks: 0,
             reports: VecDeque::new(),
         };
@@ -92,7 +109,9 @@ impl PanelModel {
         model
     }
 
+    /// To change it: the panel loads it again.
     pub fn file(&mut self, slot: Slot) -> &mut Option<Vec<u8>> {
+        self.files_changed = true;
         &mut self.files[slot.kind as usize][usize::from(slot.number)]
     }
 
@@ -118,13 +137,19 @@ impl PanelModel {
 
     /// `AnimCore_Begin`
     fn begin(&mut self, slot: Slot) {
+        if self.load.state == 3 && self.load.file == Some(slot) && !self.files_changed {
+            return;
+        }
         self.load = Load { file: Some(slot), ..Load::default() };
+        self.loads = self.loads.wrapping_add(1);
         let fail = if !self.memory_ok {
             Some(Reason::MEMORY)
-        } else if self.upload.is_some() {
+        } else if self.upload.is_some() || self.busy_loads > 0 {
+            self.busy_loads = self.busy_loads.saturating_sub(1);
             Some(Reason::STORAGE_BUSY)
         } else {
-            match self.file(slot).clone() {
+            self.files_changed = false;
+            match self.files[slot.kind as usize][usize::from(slot.number)].clone() {
                 None => Some(Reason::NO_FILE),
                 Some(data) => {
                     self.load.data = data;
@@ -139,6 +164,18 @@ impl PanelModel {
 
     /// `AnimCore_Step`
     fn step(&mut self) {
+        if let Some((slot, questions)) = self.coming.take() {
+            if questions > 0 {
+                self.coming = Some((slot, questions - 1));
+                return;
+            }
+            return self.begin(slot);
+        }
+        if let (4, Some(slot), None) = (self.load.state, self.load.file, &self.upload) {
+            if self.load.reason == Reason::STORAGE_BUSY.0 {
+                return self.begin(slot);
+            }
+        }
         let load = &mut self.load;
         match load.state {
             1 if load.loaded < load.data.len() => {
@@ -166,7 +203,7 @@ impl PanelModel {
     fn show_background(&mut self) {
         if self.screen[0] == 0x21 && self.choice[0] == 1 {
             if let Some(slot) = Self::slot(self.choice[1], self.choice[2]) {
-                self.begin(slot);
+                self.coming = Some((slot, self.late));
             }
         }
     }
@@ -198,6 +235,7 @@ impl PanelModel {
                 reply.extend(words.iter().flat_map(|w| w.to_le_bytes()));
                 reply.extend(self.choice);
                 reply.push(self.blocked.into());
+                reply.push(if self.first_build { 0 } else { self.loads });
                 return self.report(&reply);
             }
             2 => choose(&mut choice, 0, &r[4..7]),
@@ -250,7 +288,7 @@ impl PanelModel {
                 }
                 self.screen = [r[2], r[3], r[4]];
                 if uploaded {
-                    self.begin(Slot::avi(r[4]));
+                    self.coming = Some((Slot::avi(r[4]), self.late));
                 } else {
                     self.show_background();
                 }
