@@ -115,6 +115,27 @@ impl FrameTransport for PanelTransport {
     }
 }
 
+/// Stands in for a panel with the custom firmware when the window runs with `--demo`.
+pub struct DemoTransport;
+
+impl FrameTransport for DemoTransport {
+    fn send(&mut self, _: &[u8]) -> Result<Delivery> {
+        std::thread::sleep(Duration::from_millis(12));
+        Ok(Delivery::Sent)
+    }
+
+    fn wait_ready(&mut self, clock: &dyn Clock, _settle: Duration) -> Result<()> {
+        clock.sleep(Duration::from_millis(21));
+        Ok(())
+    }
+
+    fn status(&self) -> Option<String> {
+        Some("Demo, no panel".into())
+    }
+
+    fn finish(&mut self) {}
+}
+
 #[cfg(test)]
 pub mod mock {
     use super::*;

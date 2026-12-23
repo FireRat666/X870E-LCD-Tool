@@ -212,7 +212,7 @@ impl DashboardSection {
             Self::Clock => "🕒 Clock & Date",
             Self::Cpu => "💻 CPU (Usage, Temp, Freq)",
             Self::Gpu => "🎮 GPU (Usage, Temp, VRAM)",
-            Self::Ram => "🧠 RAM (Memory Usage)",
+            Self::Ram => "💾 RAM (Memory Usage)",
             Self::Network => "🌐 Network (Up/Down Bandwidth)",
         }
     }
@@ -224,6 +224,7 @@ pub struct DashboardData {
     pub title: String,
     pub theme: ThemeColor,
     pub fps: f32,
+    /// 0: no wait after each frame
     pub pacing_ms: u64,
     pub show_header: bool,
     pub show_footer: bool,
@@ -563,7 +564,9 @@ pub fn render_dashboard(data: &DashboardData, buffer: &mut [u8]) {
 
         draw_text_bgra(buffer, WIDTH, HEIGHT, card_x + 24, current_y + 18, "HARDWARE STREAM ACTIVE", accent, 2);
 
-        let status_str = if data.fps > 0.0 {
+        let status_str = if data.pacing_ms == 0 {
+            format!("{:.1} FPS", data.fps)
+        } else if data.fps > 0.0 {
             format!("{:.1} FPS (Pacing: {}ms)", data.fps, data.pacing_ms)
         } else {
             format!("Pacing: {}ms", data.pacing_ms)

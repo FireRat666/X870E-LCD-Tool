@@ -300,7 +300,8 @@ panel's refresh rate of about 30 per second. It finds this out by itself; other 
 as described above. The panel reports each frame it shows, so there is no fixed wait and `--pacing-ms`
 has no effect. If the connection or the panel is too slow, the quality goes down first and then the
 frame rate, and the video stays in real time. `x870e-lcd-stream diag` shows the firmware's own counters,
-timings and clocks, also while another program streams. This has only been tested with a model of the
+timings and clocks, also while another program streams. The tool knows version 2 of the stream's
+protocol; with another version it sends raw frames and says so. This has only been tested with a model of the
 firmware, not yet on a panel.
 
 ### 1. Interactive Desktop GUI
@@ -309,6 +310,8 @@ Launch the graphical streaming console:
 ./target/release/x870e-lcd-stream
 # or explicitly:
 ./target/release/x870e-lcd-stream gui
+# Without the panel, to look around:
+./target/release/x870e-lcd-stream gui --demo
 ```
 - **Live 720×1280 Preview**: Renders real-time WYSIWYG display preview.
 - **Source Selection**: Switch between Live System Dashboard, Test Patterns, and Custom Images.

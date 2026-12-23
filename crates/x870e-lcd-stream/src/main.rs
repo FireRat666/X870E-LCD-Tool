@@ -42,7 +42,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch the interactive graphical streaming control panel (default if no command given)
-    Gui,
+    Gui {
+        /// Run without the panel: a stream goes nowhere
+        #[arg(long)]
+        demo: bool,
+
+        /// With --demo: save pictures of the window to this directory and quit
+        #[arg(long, requires = "demo")]
+        screenshots: Option<PathBuf>,
+    },
 
     /// Stream live system telemetry dashboard (clock, CPU, GPU, RAM)
     Dashboard {
@@ -134,7 +142,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None | Some(Commands::Gui) => launch_gui(),
+        None => launch_gui(false, None),
+        Some(Commands::Gui { demo, screenshots }) => launch_gui(demo, screenshots),
         Some(Commands::Dashboard { title, theme, pack, pacing_ms }) => {
             load_pack(pack.as_deref())?;
             run_cli_dashboard(title, &theme, pacing_ms)
@@ -168,7 +177,7 @@ fn load_pack(name: Option<&str>) -> Result<Option<String>> {
 }
 
 /// Launches the interactive desktop GUI for the LCD live streamer.
-fn launch_gui() -> Result<()> {
+fn launch_gui(demo: bool, screenshots: Option<PathBuf>) -> Result<()> {
     // A pack that cannot be used must not keep the window from opening.
     let pack = load_pack(None).unwrap_or_else(|e| {
         tracing::warn!("{e:#}");
@@ -185,7 +194,7 @@ fn launch_gui() -> Result<()> {
     eframe::run_native(
         "ROG X870E LCD Live Streamer",
         options,
-        Box::new(move |cc| Ok(Box::new(StreamGuiApp::new(cc, pack)))),
+        Box::new(move |cc| Ok(Box::new(StreamGuiApp::new(cc, pack, demo, screenshots)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {}", e))
 }
@@ -233,6 +242,9 @@ fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<
             dash_data.net_rx_kbps = snap.net_rx_kbps;
             dash_data.net_tx_kbps = snap.net_tx_kbps;
             dash_data.fps = stats.fps();
+            if !stats.needs_pacing() {
+                dash_data.pacing_ms = 0;
+            }
 
             renderer::render_dashboard(&dash_data, buf);
             Ok(Taken::Frame)

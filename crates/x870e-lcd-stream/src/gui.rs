@@ -14,6 +14,7 @@ use crate::media::{self, MediaConfig, Rotation, ScaleMode};
 use crate::playback::Taken;
 use crate::renderer::{self, DashboardData, DashboardSection, ThemeColor, TimezoneConfig};
 use crate::streamer::{self, FrameSource, StreamerHandle, StreamerStats, DEFAULT_PACING_MS, PACING_WARNING, SAFE_PACING_MS};
+use crate::transport::{DemoTransport, Mode};
 use crate::video::VideoPlayer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,11 +164,22 @@ pub struct StreamGuiApp {
     theme_custom_rgb: [u8; 3],
     theme_hex_input: String,
     status_message: String,
+    /// Without the panel
+    demo: bool,
+    screenshots: Option<Screenshots>,
+}
+
+/// Demo mode only: saves pictures of the window, then closes the program.
+struct Screenshots {
+    dir: PathBuf,
+    step: usize,
+    since: Instant,
+    asked: bool,
 }
 
 impl StreamGuiApp {
     /// Creates and initializes the GUI application state with default dashboard telemetry.
-    pub fn new(_cc: &eframe::CreationContext<'_>, pack: Option<String>) -> Self {
+    pub fn new(_cc: &eframe::CreationContext<'_>, pack: Option<String>, demo: bool, screenshots: Option<PathBuf>) -> Self {
         let mut hw_mon = HardwareMonitor::new();
         let snap = hw_mon.refresh();
 
@@ -230,7 +242,11 @@ impl StreamGuiApp {
             new_frame_available: Arc::new(AtomicBool::new(false)),
             theme_custom_rgb: default_theme_rgb,
             theme_hex_input: default_theme_hex,
-            status_message: "Ready to stream".to_string(),
+            status_message: if demo { "Demo, no panel" } else { "Ready to stream" }.to_string(),
+            demo,
+            screenshots: screenshots
+                .filter(|_| demo)
+                .map(|dir| Screenshots { dir, step: 0, since: Instant::now(), asked: false }),
         }
     }
 
@@ -319,20 +335,7 @@ impl StreamGuiApp {
             }
 
             match image::open(&path) {
-                Ok(img) => {
-                    // Generate thumbnail texture for the framing preview
-                    let thumb = img.thumbnail(320, 320);
-                    let rgba = thumb.to_rgba8();
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [thumb.width() as usize, thumb.height() as usize],
-                        &rgba,
-                    );
-                    self.source_thumb_tex = Some(ctx.load_texture("source_thumb", color_img, egui::TextureOptions::LINEAR));
-                    self.image_data = Some(Arc::new(img));
-                    self.media_kind = MediaKind::Image;
-                    self.media_path = Some(path);
-                    self.status_message = "Image loaded successfully".to_string();
-                }
+                Ok(img) => self.show_image(path, img, ctx),
                 Err(e) => {
                     self.status_message = format!("Image Load Error: {}", e);
                 }
@@ -400,12 +403,17 @@ impl StreamGuiApp {
         let source = SelectedSource::new(self.shared_config.clone(), self.video_player.clone());
         let active_frame = self.active_frame.clone();
         let new_frame_available = self.new_frame_available.clone();
-        let started = streamer::start_stream(source, self.pacing_ms, move |frame| {
+        let on_sent = move |frame: &[u8]| {
             if let Ok(mut guard) = active_frame.lock() {
                 guard.copy_from_slice(frame);
             }
             new_frame_available.store(true, Ordering::Release);
-        });
+        };
+        let started = if self.demo {
+            Ok(streamer::start_stream_to(Box::new(DemoTransport), Mode::Jpeg, source, self.pacing_ms, on_sent))
+        } else {
+            streamer::start_stream(source, self.pacing_ms, on_sent)
+        };
         match started {
             Ok(stream) => {
                 self.stats = stream.stats().clone();
@@ -422,6 +430,69 @@ impl StreamGuiApp {
         self.preview_source = SelectedSource::new(self.shared_config.clone(), self.video_player.clone());
         self.status_message = message;
     }
+
+    fn take_screenshots(&mut self, ctx: &egui::Context) {
+        let Some(shots) = &mut self.screenshots else { return };
+        let done = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(picture) = done {
+            let [w, h] = picture.size.map(|side| side as u32);
+            let pixels = picture.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let path = shots.dir.join(format!("stream-{}.png", shots.step));
+            let saved = image::RgbaImage::from_raw(w, h, pixels).map(|image| image.save(&path));
+            if !matches!(saved, Some(Ok(()))) {
+                tracing::error!("Cannot save {}", path.display());
+            }
+            shots.step += 1;
+            shots.since = Instant::now();
+            shots.asked = false;
+            let size = |w, h| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
+            match shots.step {
+                1 => self.start_streaming(),
+                2 => {
+                    let gradient = image::RgbImage::from_fn(1600, 1000, |x, y| {
+                        image::Rgb([(x / 7) as u8, (y / 4) as u8, ((x ^ y) & 128) as u8])
+                    });
+                    let gradient = image::DynamicImage::ImageRgb8(gradient);
+                    self.show_image("a picture with a rather long file name for this window.png".into(), gradient, ctx);
+                    self.media_config.scale_mode = ScaleMode::CustomCrop;
+                    self.mode = StreamMode::Media;
+                }
+                3 => {
+                    self.stop_streaming("Demo, no panel".into());
+                    self.mode = StreamMode::Pattern;
+                }
+                // The smallest window
+                4 => size(760.0, 600.0),
+                5 => {
+                    self.mode = StreamMode::Dashboard;
+                    self.start_streaming();
+                }
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        } else if !shots.asked && shots.since.elapsed() > Duration::from_secs(2) {
+            shots.asked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+    }
+
+    fn show_image(&mut self, path: PathBuf, img: image::DynamicImage, ctx: &egui::Context) {
+        // Generate thumbnail texture for the framing preview
+        let thumb = img.thumbnail(320, 320);
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width() as usize, thumb.height() as usize],
+            &thumb.to_rgba8(),
+        );
+        self.source_thumb_tex = Some(ctx.load_texture("source_thumb", color_img, egui::TextureOptions::LINEAR));
+        self.image_data = Some(Arc::new(img));
+        self.media_kind = MediaKind::Image;
+        self.media_path = Some(path);
+        self.status_message = "Image loaded successfully".to_string();
+    }
 }
 
 impl eframe::App for StreamGuiApp {
@@ -430,9 +501,11 @@ impl eframe::App for StreamGuiApp {
         let repaint = if self.shows_video() { VIDEO_PREVIEW_INTERVAL } else { Duration::from_millis(100) };
         ctx.request_repaint_after(repaint);
 
+        self.take_screenshots(ctx);
         self.update_telemetry();
         self.stats.pacing_ms.store(self.pacing_ms, Ordering::Relaxed);
-        self.dashboard_data.pacing_ms = self.pacing_ms;
+        let paced = self.stream.is_none() || self.stats.needs_pacing();
+        self.dashboard_data.pacing_ms = if paced { self.pacing_ms } else { 0 };
         self.dashboard_data.fps = if self.stream.is_some() { self.stats.fps() } else { 0.0 };
         self.sync_config();
 
@@ -474,7 +547,7 @@ impl eframe::App for StreamGuiApp {
                 ui.separator();
 
                 if self.stream.is_some() {
-                    ui.label(RichText::new("● STREAMING").color(Color32::GREEN).strong());
+                    ui.label(RichText::new("▶ STREAMING").color(Color32::GREEN).strong());
                     if ui.button(RichText::new("⏹ Stop Streaming").color(Color32::WHITE)).clicked() {
                         self.stop_streaming("Streaming stopped (Panel reverted to default wallpaper)".to_string());
                     }
@@ -484,10 +557,9 @@ impl eframe::App for StreamGuiApp {
                         self.start_streaming();
                     }
                 }
-
-                ui.separator();
-                ui.label(&self.status_message);
             });
+            // A line of its own: errors are long, and a horizontal row does not wrap.
+            ui.label(&self.status_message);
             if self.stream.is_some() {
                 ui.label(self.stats.summary()).on_hover_text(
                     "Dropped: frames of the video that the panel is too slow for. They are left out so that the \
@@ -501,7 +573,8 @@ impl eframe::App for StreamGuiApp {
         egui::SidePanel::left("left_controls")
             .resizable(true)
             .default_width(420.0)
-            .show(ctx, |ui| {
+            .width_range(300.0..=460.0)
+            .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(8.0);
                 ui.heading("Source Stream Mode");
                 ui.horizontal(|ui| {
@@ -663,7 +736,7 @@ impl eframe::App for StreamGuiApp {
                             ui.label(format!("CPU: {} (Load: {:.1}%, Temp: {:.1}°C)", self.dashboard_data.cpu_name, self.dashboard_data.cpu_usage, self.dashboard_data.cpu_temp));
                             ui.label(format!("GPU: {} (Load: {:.0}%, Temp: {:.0}°C, VRAM: {:.1}/{:.1} GB)", self.dashboard_data.gpu_name, self.dashboard_data.gpu_usage, self.dashboard_data.gpu_temp, self.dashboard_data.gpu_vram_used_gb, self.dashboard_data.gpu_vram_total_gb));
                             ui.label(format!("RAM: {:.1} GB / {:.1} GB", self.dashboard_data.mem_used_gb, self.dashboard_data.mem_total_gb));
-                            ui.label(format!("NET: ▼ {:.1} MB/s | ▲ {:.1} MB/s", self.dashboard_data.net_rx_kbps / 1024.0, self.dashboard_data.net_tx_kbps / 1024.0));
+                            ui.label(format!("NET: {:.1} MB/s down, {:.1} MB/s up", self.dashboard_data.net_rx_kbps / 1024.0, self.dashboard_data.net_tx_kbps / 1024.0));
                         });
                     }
 
@@ -683,7 +756,7 @@ impl eframe::App for StreamGuiApp {
 
                             if let Some(ref path) = self.media_path {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                ui.label(RichText::new(format!("Loaded: {}", name)).strong());
+                                ui.add(egui::Label::new(RichText::new(name).strong()).truncate()).on_hover_text(path.display().to_string());
                             }
                         });
 
@@ -873,7 +946,7 @@ impl eframe::App for StreamGuiApp {
                 } else {
                     ui.label(RichText::new("200 to 250 ms do not tear with the patched firmware.").small().color(Color32::GRAY));
                 }
-            });
+            }));
 
         // Center Preview Panel
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -881,9 +954,9 @@ impl eframe::App for StreamGuiApp {
             ui.add_space(8.0);
 
             if let Some(tex) = &self.preview_texture {
-                let preview_w = 340.0;
-                let preview_h = preview_w * (1280.0 / 720.0); // 9:16 aspect ratio (~604px)
-                ui.image((tex.id(), Vec2::new(preview_w, preview_h)));
+                let panel = Vec2::new(FRAME_WIDTH as f32, FRAME_HEIGHT as f32);
+                let scale = (ui.available_size() / panel).min_elem().max(0.1);
+                ui.image((tex.id(), panel * scale));
             }
         });
     }

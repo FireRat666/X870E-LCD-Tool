@@ -252,11 +252,21 @@ impl Drop for StreamerHandle {
 
 /// Opens the panel and streams `source` to it in a thread of its own.
 pub fn start_stream(
-    mut source: impl FrameSource + 'static,
+    source: impl FrameSource + 'static,
     pacing_ms: u64,
     on_sent: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<StreamerHandle> {
-    let (mut transport, mode) = transport::open()?;
+    let (transport, mode) = transport::open()?;
+    Ok(start_stream_to(transport, mode, source, pacing_ms, on_sent))
+}
+
+pub fn start_stream_to(
+    mut transport: Box<dyn FrameTransport>,
+    mode: Mode,
+    mut source: impl FrameSource + 'static,
+    pacing_ms: u64,
+    on_sent: impl FnMut(&[u8]) + Send + 'static,
+) -> StreamerHandle {
     let stats = StreamerStats::new(pacing_ms);
     info!("{}", mode.message());
     if let Ok(mut m) = stats.mode.lock() {
@@ -276,7 +286,7 @@ pub fn start_stream(
         transport.finish();
         thread_stats.running.store(false, Ordering::SeqCst);
     });
-    Ok(StreamerHandle { stats, join_handle: Some(join_handle) })
+    StreamerHandle { stats, join_handle: Some(join_handle) }
 }
 
 #[cfg(test)]
