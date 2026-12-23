@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 ab_glyph = { workspace = true }
+flate2 = "1"
 epaint_default_fonts = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }

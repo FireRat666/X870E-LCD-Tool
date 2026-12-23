@@ -137,6 +137,12 @@ enum AssetCommands {
         #[arg(long)]
         preload: Option<PathBuf>,
 
+        /// ASUS's "MB Manager" (MB_ModelApp_*.zip as downloaded, or the installed
+        /// "ASUS MB Manager.exe"): the wallpapers and small previews of the animations,
+        /// for those who have no preload image
+        #[arg(long)]
+        mb_manager: Option<PathBuf>,
+
         /// Name of the new pack
         #[arg(short, long, default_value = "firmware")]
         name: String,
@@ -451,15 +457,16 @@ fn run_backup(output: &Path) -> Result<()> {
 fn run_assets(command: AssetCommands) -> Result<()> {
     let dir = packs_dir();
     match command {
-        AssetCommands::Extract { firmware, preload, name, force } => {
-            let done = extract(&firmware, preload.as_deref(), &dir, &name, force).with_context(
-                || format!("Could not extract {} (--force replaces a pack)", firmware.display()),
-            )?;
+        AssetCommands::Extract { firmware, preload, mb_manager, name, force } => {
+            let done = extract(&firmware, preload.as_deref(), mb_manager.as_deref(), &dir, &name, force)
+                .with_context(|| format!("Could not extract {} (--force replaces a pack)", firmware.display()))?;
             println!(
                 "✓ Extracted {} images, {} fonts and {} animations of {} to {}",
                 done.images, done.fonts, done.animations, done.firmware, done.path.display()
             );
-            if preload.is_none() {
+            if preload.is_none() && mb_manager.is_some() {
+                println!("  The animations are small previews. The real ones are in the preload image (--preload).");
+            } else if preload.is_none() {
                 println!(
                     "  The firmware file has no animations, wallpapers or theme backgrounds. They are\n  \
                      in the panel's separate preload image (--preload)."

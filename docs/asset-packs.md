@@ -26,10 +26,13 @@ GUI has the same under **Assets**.
 |---|---|
 | Firmware file (`ALDR4-S7R7-0109.bin`, 8 MB) | The 12 bitmap fonts, the 15 user interface images and the text colours |
 | Preload image (56 MB, `--preload`) | The built-in animations, the wallpapers and the background videos of the themes |
+| ASUS's MB Manager (`MB_ModelApp_*.zip` as downloaded, or `ASUS MB Manager.exe`; `--mb-manager`) | The six wallpapers, and previews of 174x300 pixels of both animations and three themes |
 
-The preload image is flashed separately and is not part of the firmware file. This tool has
-no way to read it from the panel. Extraction from it follows its documented header, but has
-only been tested with made-up data.
+The preload image is flashed separately and is not part of the firmware file. Only the custom
+firmware built with `FLASH_READ=1` can send it: `x870e-lcd backup-flash` copies it to a file.
+If both are given, the preload image comes first and MB Manager fills the gaps. Tested with
+version 1.01.10 of MB Manager; nothing of it is run. Extraction from the preload image
+follows its documented header, but has only been tested with made-up data.
 
 A firmware file is only read if its version is known: its version string, its size and the
 SHA-256 of its asset area have to match. Files made by `x870e-lcd-patcher` are recognised,

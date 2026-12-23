@@ -4192,6 +4192,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "epaint_default_fonts",
+ "flate2",
  "image",
  "serde",
  "serde_json",

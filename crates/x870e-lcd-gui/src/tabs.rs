@@ -491,7 +491,7 @@ impl App {
         let (preload, name, overwrite) = (self.preload_path.clone(), self.pack_name.clone(), self.pack_overwrite);
         self.extracting = true;
         self.events.run(move || {
-            let result = extract(&firmware, preload.as_deref(), &packs_dir(), &name, overwrite);
+            let result = extract(&firmware, preload.as_deref(), None, &packs_dir(), &name, overwrite);
             WindowEvent::Extracted(result.map_err(|e| e.to_string()))
         });
     }

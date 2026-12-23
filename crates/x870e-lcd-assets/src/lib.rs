@@ -9,6 +9,7 @@ pub mod animation;
 pub mod extract;
 pub mod firmware;
 pub mod font;
+pub mod mb_manager;
 pub mod pack;
 pub mod roles;
 pub mod skin;

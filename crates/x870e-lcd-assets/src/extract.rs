@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::firmware::{preload, Firmware};
+use crate::mb_manager;
 use crate::pack::{check_pack_id, AnimationEntry, FontEntry, Manifest, MANIFEST};
 use crate::{read_limited, AssetError, AssetPack, Result};
 
@@ -18,12 +19,14 @@ pub struct Extracted {
     pub animations: usize,
 }
 
-/// Extracts `firmware` (and, if given, the separate preload image) to `packs_dir/id`. The
-/// pack appears only when it is complete. An existing pack is replaced if `overwrite` is
+/// Extracts `firmware` to `packs_dir/id`, and the separate preload image if given. From
+/// `mb_manager`, ASUS's program or its ZIP file, come pictures the preload image did not
+/// give: the wallpapers, and small previews in place of the animations. The pack appears only when it is complete. An existing pack is replaced if `overwrite` is
 /// set.
 pub fn extract(
     firmware: &Path,
     preload_image: Option<&Path>,
+    mb_manager: Option<&Path>,
     packs_dir: &Path,
     id: &str,
     overwrite: bool,
@@ -43,7 +46,15 @@ pub fn extract(
         Some(path) => Some(read_limited(path, preload::SIZE as u64)?),
         None => None,
     };
-    let videos = preload_data.as_deref().map(preload::assets).transpose()?.unwrap_or_default();
+    let mut videos = preload_data.as_deref().map(preload::assets).transpose()?.unwrap_or_default();
+    let program = mb_manager.map(mb_manager::read_program).transpose()?;
+    if let Some(program) = &program {
+        for (name, picture) in mb_manager::pictures(program)? {
+            if !videos.iter().any(|(n, _)| *n == name) {
+                videos.push((name, picture));
+            }
+        }
+    }
 
     create_dir(packs_dir)?;
     let work = packs_dir.join(format!(".{id}.{}.tmp", std::process::id()));
@@ -114,6 +125,14 @@ fn write_pack(dir: &Path, firmware: &Firmware, videos: &[(&str, &[u8])]) -> Resu
             manifest.animations.insert(name.to_string(), AnimationEntry::Avi { file });
         } else if data.starts_with(&[0xFF, 0xD8]) {
             let file = format!("images/{name}.jpg");
+            write(&dir.join(&file), data)?;
+            manifest.images.insert(name.to_string(), file);
+        } else if data.starts_with(b"GIF") {
+            let file = format!("animations/{name}.gif");
+            write(&dir.join(&file), data)?;
+            manifest.animations.insert(name.to_string(), AnimationEntry::Gif { file });
+        } else if data.starts_with(b"\x89PNG") {
+            let file = format!("images/{name}.png");
             write(&dir.join(&file), data)?;
             manifest.images.insert(name.to_string(), file);
         } else {
