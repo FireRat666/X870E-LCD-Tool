@@ -395,7 +395,7 @@ Official ASUS stock firmware `0109` contains several firmware bugs that prevent 
 `x870e-lcd-patcher` applies the unified 3-part patch suite to official stock firmware `0109` to enable 100% clean, tear-free live video streaming while preserving all factory wallpapers and animations.
 
 > [!NOTE]
-> Firmware patching and USB firmware flashing are currently designed and verified specifically for the ROG Crosshair X870E Extreme (`0b05:1c83`, FW 0109). Custom streaming patches should not be flashed onto a Glacial panel. `x870e-lcd-flash` only looks for the Extreme's panel and for the update mode `0b05:1c82`. It is not known whether a Glacial uses the same id in update mode, so do not run it there.
+> Firmware patching and USB firmware flashing are currently designed and verified specifically for the ROG Crosshair X870E Extreme (`0b05:1c83`, FW 0109). Custom streaming patches should not be flashed onto a Glacial panel. `x870e-lcd-flash` only looks for the Extreme's panel and for the update mode `0b05:1c82`. It is not known whether a Glacial uses the same id in update mode, so do not run it there. The patcher accepts only the exact official file, or one it has patched before; it does not repair damaged files.
 
 ```bash
 # 1. Inspect firmware (validates Sum32 checksum and patch status):
@@ -427,35 +427,59 @@ Official ASUS stock firmware `0109` contains several firmware bugs that prevent 
 
 ### Using `x870e-lcd-flash` on Linux
 
-1. **Simulate / Validate (Dry Run)**:
-   Verify image integrity and Sum32 checksum without touching hardware:
+The tool is only for the **ROG Crosshair X870E Extreme**. It asks which motherboard you have and continues only when you type `EXTREME`. A panel in Update Mode does not show which board it belongs to, so the tool cannot check this for you. If the panel of a Glacial (`0b05:1d93`) is connected, it refuses. In a script, use `--board x870e-extreme`.
+
+1. **Check the image (Dry Run)**, without touching the hardware:
    ```bash
    ./target/release/x870e-lcd-flash ALDR4-S7R7-patched-0109.bin --dry-run
    ```
+   Accepted are the official firmware 0109 and that firmware with the streaming patch, both compared byte for byte. A damaged file is refused and never repaired.
 
 2. **Flash Firmware over USB**:
-   The tool automatically puts the panel into Update Mode (`0b05:1c82`), checks the SPI NOR flash ID, erases the image partition, transmits 2047 bulk chunks with hardware ACKs, verifies the Sum32 checksum, and issues `DevRst` to reboot back into application mode:
+   The tool puts the panel into Update Mode (`0b05:1c82`), erases the image partition, sends 2047 blocks and waits for the ACK of each one. Only when every block was acknowledged does it send `DevRst`, which verifies the Sum32 and restarts the panel:
    ```bash
-   ./target/release/x870e-lcd-flash ALDR4-S7R7-patched-0109.bin
+   sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-patched-0109.bin
+   ```
+   `sudo` is needed because the udev rules of this project cover the normal mode only, not the Update Mode.
+
+3. **If flashing fails in the middle**: **leave the power on**, do not shut down, restart or suspend. The panel is not restarted and should still be in Update Mode. Run the tool again:
+   ```bash
+   sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-0109.bin --no-reboot
    ```
 
-3. **Flashing an Unresponsive Panel (Already in Bootloader Mode)**:
-   If the panel is already stuck in Update Mode (`0b05:1c82`):
-   ```bash
-   ./target/release/x870e-lcd-flash ALDR4-S7R7-0109.bin --no-reboot
-   ```
+#### Custom firmware
+
+`--allow-custom` allows other images. They must have the right size and Sum32, a plausible vector table, a version string and the recovery marker `X870E-LCD-RESCUE-2` of firmware that goes to Update Mode by itself after failed starts. You have to type a longer confirmation in a terminal.
+
+**These checks cannot prove that an image starts.** They only find some images that surely do not. `--no-recovery-i-accept-the-risk` also allows an image without the marker. If such an image does not start, the panel may be lost until ASUS repairs the board.
 
 ---
 
 ## ⚠️ Emergency Recovery (Restoring the LCD)
 
-If your 5-inch LCD panel ever enters an unresponsive or black screen state and does not recover across normal reboots, it can be restored to full working factory condition:
+> [!CAUTION]
+> **Not every state can be repaired over USB.** Flashing needs a panel that reaches Update Mode (`0b05:1c82`). If a bad firmware crashes before it can take the request for Update Mode, neither this tool nor the updater of ASUS can help. This has really happened: the whole motherboard had to go back to ASUS.
+
+First look at how the panel shows up: `lsusb | grep 0b05`
+
+| `lsusb` shows | What to do |
+|---|---|
+| `0b05:1c82` (Update Mode) | Leave the power on, flash the stock firmware with `--no-reboot` (Method A) |
+| `0b05:1c83` all the time | Flash the stock firmware normally (Method A) |
+| `0b05:1c83` for moments, again and again | Try `--catch` (Method A) |
+| nothing at all | USB cannot help. Switch the power supply off for a minute and look again. If it stays away, contact ASUS |
 
 ### Method A: Using `x870e-lcd-flash` on Linux
 Flash the official unpatched stock firmware `ALDR4-S7R7-0109.bin`:
 ```bash
-./target/release/x870e-lcd-flash ALDR4-S7R7-0109.bin
+sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-0109.bin
 ```
+
+For a panel that restarts again and again:
+```bash
+sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-0109.bin --catch
+```
+The tool checks the image and asks its questions first. Then it waits up to 5 minutes for the panel, asks it for Update Mode as soon as it appears, and repeats this until the panel is there. This works only if the firmware lives long enough to take the request, so it can fail.
 
 ### Method B: Native Windows Recovery
 1. **Download Official ASUS LCD Firmware**:
@@ -474,7 +498,7 @@ Flash the official unpatched stock firmware `ALDR4-S7R7-0109.bin`:
 3. **Flashing Procedure**:
    * Boot **natively** into Windows (or a Windows PE / Windows To-Go USB drive). **DO NOT use Wine.**
    * Extract and run the ASUS update tool executable (`ASUS_MB20245InchLCD_FW0109_UpdateTool`).
-   * The tool will detect the panel and cleanly rewrite the factory firmware and stock wallpaper assets into the onboard SPI flash.
+   * The tool needs a panel that it can reach over USB, like Method A. It then writes the factory firmware again.
 
 ---
 
