@@ -73,7 +73,12 @@ fn read_block(link: &mut dyn PanelLink, offset: u32, block: &mut [u8]) -> Result
                 problem = "its data stopped";
             }
             Some(r) if r.status == ReplyStatus::Busy => problem = "it is still busy with another transfer",
-            Some(_) => problem = "it refused the request",
+            Some(r) if r.status == ReplyStatus::NotStarted => problem = "it could not start the transfer",
+            // The same request would be refused again.
+            Some(r) if r.status == ReplyStatus::Refused => {
+                return Err(LcdError::Panel(format!("the panel refused to read the flash at 0x{offset:07x}")))
+            }
+            Some(_) => problem = "its answer does not fit",
             None => {}
         }
         drain_bulk(link)?;
@@ -258,6 +263,9 @@ mod tests {
         reports: VecDeque<Report>,
         sending: VecDeque<u8>,
         transfers: u32,
+        /// Requests for data (counted from 0) that get this status
+        refuse: fn(u32) -> u8,
+        requests: u32,
         /// The data of these transfers stops for longer than the time-out
         pauses: Vec<u32>,
         paused: bool,
@@ -277,6 +285,8 @@ mod tests {
                 supported: true,
                 reports: VecDeque::new(),
                 sending: VecDeque::new(),
+                refuse: |_| 0,
+                requests: 0,
                 transfers: 0,
                 pauses: vec![],
                 paused: false,
@@ -303,7 +313,11 @@ mod tests {
                     reply[2] = 2;
                 } else if length > 0 && !self.sending.is_empty() {
                     reply[2] = 3;
+                } else if length > 0 && (self.refuse)(self.requests) != 0 {
+                    reply[2] = (self.refuse)(self.requests);
+                    self.requests += 1;
                 } else if length > 0 {
+                    self.requests += 1;
                     reply[8..12].copy_from_slice(&r[7..11]);
                     self.requested.push(offset as u32);
                     self.sending.extend(&self.flash[offset..offset + length]);
@@ -378,6 +392,26 @@ mod tests {
         assert_eq!(panel.transfers, 8, "two of six blocks were read again");
         let error = run(&mut panel, &dir.file()).0.unwrap_err().to_string();
         assert!(error.contains("already exists"));
+    }
+
+    #[test]
+    fn a_transfer_that_does_not_start_is_tried_again_and_a_bad_request_not() {
+        let (dir, mut panel) = (Dir::new("status4"), Panel::new());
+        panel.refuse = |n| if n % 3 == 1 { 4 } else { 0 };
+        run(&mut panel, &dir.file()).0.unwrap();
+        assert!(std::fs::read(dir.file()).unwrap() == panel.flash);
+
+        let (dir, mut panel) = (Dir::new("status2"), Panel::new());
+        panel.refuse = |n| if n == 2 { 2 } else { 0 };
+        let error = run(&mut panel, &dir.file()).0.unwrap_err().to_string();
+        assert!(error.contains("refused"), "{error}");
+        assert_eq!(panel.requests, 3, "not asked again");
+
+        let (dir, mut panel) = (Dir::new("status4s"), Panel::new());
+        panel.refuse = |_| 4;
+        let error = run(&mut panel, &dir.file()).0.unwrap_err().to_string();
+        assert!(error.contains("could not start"), "{error}");
+        assert_eq!(panel.requests, ATTEMPTS);
     }
 
     #[test]
