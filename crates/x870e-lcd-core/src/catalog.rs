@@ -12,10 +12,12 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info};
 
+use crate::protocol::{CUSTOM_SLOT_COUNT, PANEL_HEIGHT, PANEL_WIDTH};
+
 /// Metadata entry for a custom image flashed to an SPI flash slot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SlotEntry {
-    /// Zero-based slot index on the SPI flash memory (0..=255)
+    /// Zero-based slot index on the SPI flash memory (0..=31)
     pub slot: u8,
     /// Display name or label for the image
     pub title: String,
@@ -140,16 +142,9 @@ impl SlotCatalog {
         Ok(())
     }
 
-    /// Finds the lowest available free slot index within `0..max_slots` (e.g. 256 for slots 0..=255).
-    pub fn next_free_slot(&self, max_slots: u16) -> Option<u8> {
-        let limit = max_slots.min(256);
-        for s in 0..limit {
-            let slot_u8 = s as u8;
-            if !self.slots.contains_key(&slot_u8) {
-                return Some(slot_u8);
-            }
-        }
-        None
+    /// Finds the lowest free slot of the panel.
+    pub fn next_free_slot(&self) -> Option<u8> {
+        (0..CUSTOM_SLOT_COUNT).find(|slot| !self.slots.contains_key(slot))
     }
 
     /// Returns whether the given slot is currently occupied in the catalog.
@@ -171,6 +166,11 @@ impl SlotCatalog {
         }
     }
 
+    /// Path of the full-size copy of a slot's image, for the preview.
+    pub fn picture_path(&self, slot: u8) -> PathBuf {
+        thumbnails_dir().join(format!("slot_{slot}_full.jpg"))
+    }
+
     /// Adds or updates a custom slot entry, generating a thumbnail and saving the catalog.
     pub fn add_slot(
         &mut self,
@@ -188,6 +188,15 @@ impl SlotCatalog {
             .save(&thumb_path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
 
+        // Keep the picture as sent, if it is one. An older copy must not stay in any case.
+        let picture_path = self.picture_path(entry.slot);
+        let _ = fs::remove_file(&picture_path);
+        if (preview_img.width(), preview_img.height()) == (PANEL_WIDTH, PANEL_HEIGHT) {
+            if let Err(e) = preview_img.to_rgb8().save(&picture_path) {
+                error!("Failed to save {:?}: {}", picture_path, e);
+            }
+        }
+
         info!("Registering Slot {} in catalog: {}", entry.slot, entry.title);
         self.slots.insert(entry.slot, entry);
         self.save()
@@ -201,6 +210,7 @@ impl SlotCatalog {
             if thumb_path.exists() {
                 let _ = fs::remove_file(thumb_path);
             }
+            let _ = fs::remove_file(self.picture_path(slot));
             info!("Removed Slot {} from catalog", slot);
             self.save()?;
         }
@@ -215,7 +225,7 @@ mod tests {
     #[test]
     fn test_next_free_slot() {
         let mut catalog = SlotCatalog::default();
-        assert_eq!(catalog.next_free_slot(64), Some(0));
+        assert_eq!(catalog.next_free_slot(), Some(0));
 
         catalog.slots.insert(
             0,
@@ -228,7 +238,7 @@ mod tests {
                 thumbnail_filename: "slot_0.png".into(),
             },
         );
-        assert_eq!(catalog.next_free_slot(64), Some(1));
+        assert_eq!(catalog.next_free_slot(), Some(1));
 
         catalog.slots.insert(
             1,
@@ -241,11 +251,17 @@ mod tests {
                 thumbnail_filename: "slot_1.png".into(),
             },
         );
-        assert_eq!(catalog.next_free_slot(64), Some(2));
+        assert_eq!(catalog.next_free_slot(), Some(2));
 
         // When slot 0 is removed, slot 0 should be reallocated
         catalog.slots.remove(&0);
-        assert_eq!(catalog.next_free_slot(64), Some(0));
+        assert_eq!(catalog.next_free_slot(), Some(0));
+
+        // The panel has 32 slots
+        for slot in 0..32 {
+            catalog.slots.insert(slot, SlotEntry::new(slot, "test.png", 1));
+        }
+        assert_eq!(catalog.next_free_slot(), None);
     }
 
     #[test]

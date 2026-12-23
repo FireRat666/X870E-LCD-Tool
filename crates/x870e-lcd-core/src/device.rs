@@ -7,7 +7,7 @@ use tracing::{debug, info};
 
 use crate::protocol::{
     self, upload, DisplayMode, HwLayout, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_OUT,
-    LCD_PRODUCT_ID, PACKET_LEN,
+    CUSTOM_SLOT_COUNT, LCD_PRODUCT_ID, PACKET_LEN,
 };
 
 #[derive(Error, Debug)]
@@ -25,8 +25,19 @@ pub enum LcdError {
     },
     #[error("Flash operation timed out: {0}")]
     UploadTimeout(&'static str),
+    #[error("Slot {0} does not exist: the panel has the custom image slots 0 to {max}", max = CUSTOM_SLOT_COUNT - 1)]
+    InvalidSlot(u8),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Refuses slots the panel does not have, before anything is sent.
+fn check_slot(slot: u8) -> Result<(), LcdError> {
+    if slot < CUSTOM_SLOT_COUNT {
+        Ok(())
+    } else {
+        Err(LcdError::InvalidSlot(slot))
+    }
 }
 
 pub struct LcdDevice {
@@ -87,6 +98,9 @@ impl LcdDevice {
 
     /// Turns display off, or sets mode (static image, animation, or hardware monitor)
     pub fn set_mode(&self, mode: DisplayMode) -> Result<(), LcdError> {
+        if let DisplayMode::CustomSlot(slot) | DisplayMode::StaticImage(slot) = mode {
+            check_slot(slot)?;
+        }
         debug!("Setting display mode to {:?}", mode);
         let sync = protocol::packet_sync();
         self.send_hid_packet(&sync)?;
@@ -154,6 +168,7 @@ impl LcdDevice {
 
     /// Explicitly deletes a custom image stored in SPI flash for a specific slot
     pub fn delete_custom_image_slot(&self, slot: u8) -> Result<(), LcdError> {
+        check_slot(slot)?;
         info!("Erasing custom image from motherboard SPI flash slot {}...", slot);
         self.drain_hid();
 
@@ -190,6 +205,7 @@ impl LcdDevice {
 
     /// Uploads a raw JPEG image buffer and displays it on the screen
     pub fn upload_and_display_jpeg(&self, jpeg_data: &[u8], target_slot: u8) -> Result<(), LcdError> {
+        check_slot(target_slot)?;
         let total_len = jpeg_data.len() as u32;
         info!("Beginning JPEG upload to custom LCD slot {} ({} bytes)", target_slot, total_len);
 
@@ -310,5 +326,17 @@ impl LcdDevice {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_the_panel_does_not_have_are_refused() {
+        assert!(check_slot(0).is_ok() && check_slot(31).is_ok());
+        let error = check_slot(32).unwrap_err().to_string();
+        assert_eq!(error, "Slot 32 does not exist: the panel has the custom image slots 0 to 31");
     }
 }

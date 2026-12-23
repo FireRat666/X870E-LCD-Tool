@@ -10,7 +10,7 @@ use image::DynamicImage;
 
 use x870e_lcd_core::{
     encode_to_jpeg, process_image, DisplayMode, FitMode, HardwareMonitor, HwLayout, LcdDevice,
-    SensorMetric, SlotCatalog, SlotEntry,
+    SensorMetric, SlotCatalog, SlotEntry, CUSTOM_SLOT_COUNT,
 };
 
 #[derive(Parser)]
@@ -32,7 +32,7 @@ enum Commands {
         #[arg(value_enum)]
         mode: CliMode,
 
-        /// Preset index for default wallpaper (0..5), custom slot (0..3+), or animation preset (0..1)
+        /// Preset index for default wallpaper (0..5), custom slot (0..31), or animation preset (0..1)
         #[arg(short, long, default_value_t = 0)]
         index: u8,
 
@@ -40,7 +40,7 @@ enum Commands {
         #[arg(short, long, value_enum, default_value_t = CliHwLayout::Triple)]
         layout: CliHwLayout,
 
-        /// Hardware monitor theme style (1..4)
+        /// Theme (0..3; 4 shows the BIOS Flashback video; multi always uses 3)
         #[arg(short, long, default_value_t = 2)]
         theme: u8,
     },
@@ -63,8 +63,8 @@ enum Commands {
 
     /// Erase custom flashed image from SPI flash slot
     Erase {
-        /// Custom flash slot to erase (0, 1, 2, 3...)
-        #[arg(short, long, default_value_t = 0)]
+        /// Custom flash slot to erase (0..31)
+        #[arg(short, long, default_value_t = 0, value_parser = parse_slot)]
         slot: u8,
     },
 
@@ -84,8 +84,8 @@ enum Commands {
         #[arg(short, long, default_value_t = 90)]
         quality: u8,
 
-        /// Custom storage slot on panel (0..=63). If omitted, automatically selects next free slot.
-        #[arg(short, long)]
+        /// Custom storage slot on panel (0..=31). If omitted, automatically selects next free slot.
+        #[arg(short, long, value_parser = parse_slot)]
         slot: Option<u8>,
     },
 
@@ -99,7 +99,7 @@ enum Commands {
         #[arg(short, long, value_enum, default_value_t = CliHwLayout::Triple)]
         layout: CliHwLayout,
 
-        /// Theme style (1..4, Multi-info requires Theme 3)
+        /// Theme (0..3; 4 shows the BIOS Flashback video; multi always uses 3)
         #[arg(short, long, default_value_t = 3)]
         theme: u8,
 
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
         Commands::Mode { mode, index, layout, mut theme } => {
             let dev = LcdDevice::open()?;
             let hw_layout: HwLayout = layout.into();
-            theme = if hw_layout == HwLayout::Multi { 3 } else { theme.clamp(1, 4) };
+            theme = if hw_layout == HwLayout::Multi { 3 } else { theme.min(4) };
             match mode {
                 CliMode::Off => dev.set_mode(DisplayMode::Off)?,
                 CliMode::Monitor => dev.init_hw_monitor(hw_layout, theme)?,
@@ -222,10 +222,10 @@ fn main() -> Result<()> {
         Commands::ListImages => {
             let catalog = SlotCatalog::load();
             if catalog.slots.is_empty() {
-                println!("No custom images recorded in local catalog (0 / 256 slots used).");
+                println!("No custom images recorded in local catalog (0 / {CUSTOM_SLOT_COUNT} slots used).");
                 println!("Use `x870e-lcd set-image <PATH>` to upload images.");
             } else {
-                println!("Installed Custom Images ({}/256 slots used):", catalog.slots.len());
+                println!("Installed Custom Images ({}/{CUSTOM_SLOT_COUNT} slots used):", catalog.slots.len());
                 println!("{:<6} {:<24} {:<10} {:<24}", "Slot", "Title", "Size", "Original File");
                 println!("{:-<6} {:-<24} {:-<10} {:-<24}", "", "", "", "");
                 for (slot, entry) in &catalog.slots {
@@ -242,7 +242,7 @@ fn main() -> Result<()> {
             let mut catalog = SlotCatalog::load();
             let target_slot = match slot {
                 Some(s) => s,
-                None => catalog.next_free_slot(256).context("No free custom flash slots available (0..=255 are all occupied)")?,
+                None => catalog.next_free_slot().context("All 32 custom image slots are in use. Erase one, or choose one to overwrite with --slot")?,
             };
             if slot.is_none() {
                 println!("Auto-allocated next available slot: Slot {}", target_slot);
@@ -267,7 +267,7 @@ fn main() -> Result<()> {
 
         Commands::Monitor { interval, layout, mut theme, temp_warning } => {
             let hw_layout: HwLayout = layout.into();
-            theme = if hw_layout == HwLayout::Multi { 3 } else { theme.clamp(1, 4) };
+            theme = if hw_layout == HwLayout::Multi { 3 } else { theme.min(4) };
             println!("Initializing hardware monitor mode ({:?}, theme {})...", hw_layout, theme);
             let dev = LcdDevice::open()?;
             dev.init_hw_monitor(hw_layout, theme)?;
@@ -346,4 +346,30 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_slot(text: &str) -> Result<u8, String> {
+    let last = CUSTOM_SLOT_COUNT - 1;
+    text.parse()
+        .ok()
+        .filter(|slot| (0..=last).contains(slot))
+        .ok_or_else(|| format!("the panel has the custom image slots 0 to {last}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only parses the arguments: nothing here opens the device.
+    #[test]
+    fn slots_are_checked_before_anything_runs() {
+        for slot in ["32", "255", "-1", "x"] {
+            for command in [vec!["erase"], vec!["set-image", "a.png"]] {
+                let slot = format!("--slot={slot}");
+                let args = ["x870e-lcd"].into_iter().chain(command).chain([slot.as_str()]);
+                assert!(Cli::try_parse_from(args).is_err());
+            }
+        }
+        assert!(Cli::try_parse_from(["x870e-lcd", "erase", "--slot", "31"]).is_ok());
+    }
 }

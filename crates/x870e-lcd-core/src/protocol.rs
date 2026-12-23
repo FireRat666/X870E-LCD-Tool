@@ -9,6 +9,10 @@ pub const PACKET_LEN: usize = 65; // Report ID + 64 bytes
 pub const PANEL_WIDTH: u32 = 720;
 pub const PANEL_HEIGHT: u32 = 1280;
 
+/// Number of custom image slots of the panel. The firmware refuses to select a higher slot
+/// (UsbCmd_SelectFile) and keeps the one selected before, which an upload would overwrite.
+pub const CUSTOM_SLOT_COUNT: u8 = 32;
+
 pub const BULK_EP_OUT: u8 = 0x02;
 pub const BULK_CHUNK_SIZE: usize = 4096;
 
@@ -45,7 +49,7 @@ pub enum DisplayMode {
     Off,
     /// Factory built-in default wallpaper (Presets 0..=5)
     DefaultWallpaper(u8),
-    /// Custom static image from SPI flash memory (Slots 0..=N)
+    /// Custom static image from SPI flash memory (Slots 0..=31)
     CustomSlot(u8),
     /// Backward-compatible alias for CustomSlot
     StaticImage(u8),
@@ -114,8 +118,10 @@ pub fn packet_set_mode(mode: DisplayMode) -> [u8; PACKET_LEN] {
 
 /// Packet for setting backlight brightness (0..=100%) and standby wallpaper state (Cmd 0x5c)
 ///
-/// `standby_wallpaper`: If true (0x14), keeps Default Wallpaper visible on standby power
-/// when system enters sleep, hibernate, or soft-off states. If false (0x00), turns off display.
+/// The panel writes these settings to its flash on every call.
+///
+/// `standby_wallpaper`: If true (0x14), shows built-in animation 0 on standby power when the
+/// system enters sleep, hibernate, or soft-off states. If false (0x00), turns off display.
 pub fn packet_set_brightness(level: u8, standby_wallpaper: bool) -> [u8; PACKET_LEN] {
     let mut pkt = new_packet();
     let val = level.min(100);
@@ -123,7 +129,7 @@ pub fn packet_set_brightness(level: u8, standby_wallpaper: bool) -> [u8; PACKET_
     pkt[2] = 0x01;
     pkt[5] = val;
     pkt[9] = val;
-    pkt[10] = 0x14; // Backlight enable flag
+    pkt[10] = 0x14; // Screen while the PC runs: built-in animation (0), also after a restart
     pkt[15] = val;
     pkt[16] = if standby_wallpaper { 0x14 } else { 0x00 };
     pkt
@@ -139,7 +145,8 @@ pub fn packet_sync() -> [u8; PACKET_LEN] {
 /// Configure hardware monitor layout and theme (Cmd 0x52)
 ///
 /// layout: Single (0), Dual (1), Triple (2), Multi (4)
-/// theme: 1, 2, 3 (visual background styles)
+/// theme: 0 to 3 are background videos; 3 also has a page layout of its own. 4 shows the
+/// video of the BIOS Flashback and warning screens.
 pub fn packet_hw_layout(layout: HwLayout, theme: u8) -> [u8; PACKET_LEN] {
     let mut pkt = new_packet();
     pkt[1] = 0x52;

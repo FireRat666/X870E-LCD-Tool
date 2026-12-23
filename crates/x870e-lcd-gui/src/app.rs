@@ -866,7 +866,7 @@ impl eframe::App for LcdGuiApp {
         ctx.input(|i| {
             if !i.raw.dropped_files.is_empty() {
                 for file in &i.raw.dropped_files {
-                    let target_slot = self.catalog.next_free_slot(256).unwrap_or(self.selected_custom_slot);
+                    let target_slot = self.catalog.next_free_slot().unwrap_or(self.selected_custom_slot);
                     if let Some(path) = &file.path {
                         self.open_crop_modal(path.clone(), target_slot, ctx);
                         self.active_tab = ActiveTab::ImageUpload;
@@ -1509,7 +1509,7 @@ impl eframe::App for LcdGuiApp {
                     // 2. Custom Flashed Images (SPI Flash Storage)
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Custom Images (Motherboard SPI Storage)").strong());
-                        let free_slot = self.catalog.next_free_slot(256);
+                        let free_slot = self.catalog.next_free_slot();
                         if let Some(next) = free_slot {
                             ui.label(RichText::new(format!("(Next Free: Slot {next})")).size(11.0).color(Color32::from_rgb(100, 200, 120)));
                         } else {
@@ -1626,7 +1626,7 @@ impl eframe::App for LcdGuiApp {
                             }
 
                             // 2b. The "+ Add Image" Card (Puts image in next free slot)
-                            let free_slot_opt = self.catalog.next_free_slot(256);
+                            let free_slot_opt = self.catalog.next_free_slot();
                             let add_card_w = 90.0;
                             let add_card_h = 160.0;
                             let (add_rect, add_resp) = ui.allocate_exact_size(Vec2::new(add_card_w, add_card_h), egui::Sense::click());
@@ -1688,7 +1688,7 @@ impl eframe::App for LcdGuiApp {
                             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
                             .pick_file()
                         {
-                            let slot = self.catalog.next_free_slot(256).unwrap_or(self.selected_custom_slot);
+                            let slot = self.catalog.next_free_slot().unwrap_or(self.selected_custom_slot);
                             self.selected_custom_slot = slot;
                             self.open_crop_modal(path, slot, ctx);
                         }
