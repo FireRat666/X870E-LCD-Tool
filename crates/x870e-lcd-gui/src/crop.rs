@@ -245,7 +245,8 @@ impl CropWindow {
                     }
                 });
             });
-            ui.separator();
+            // no separator: a vertical one takes all the height and hides the buttons
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new("On the panel").strong());
                 let (rect, _) = ui.allocate_exact_size(vec2(200.0, 200.0 * 16.0 / 9.0), Sense::hover());

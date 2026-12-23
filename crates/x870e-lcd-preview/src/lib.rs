@@ -89,10 +89,6 @@ pub fn render(screen: &Screen, skin: &Skin, elapsed: Duration) -> Preview {
             canvas.fields(&layout::WARNING, &[(title.clone(), value.clone())]);
         }
     }
-    let uses_text = matches!(screen, Screen::Monitor { .. } | Screen::Warning { .. });
-    if uses_text && roles::FONT_ROLES.iter().any(|r| !skin.is_from_pack(r.name)) {
-        canvas.notes.push("The text is drawn with a free font of the same size.".into());
-    }
     Preview { image: canvas.image, notes: canvas.notes }
 }
 
@@ -167,6 +163,9 @@ impl Canvas<'_> {
     }
 
     fn fields(&mut self, fields: &[Field], slots: &[(String, String)]) {
+        if fields.iter().any(|f| !self.skin.is_from_pack(f.font.name)) {
+            self.notes.push("The text is drawn with a free font of the same size.".into());
+        }
         let texts: Vec<SlotText> =
             slots.iter().map(|(label, value)| SlotText::from_host(label, value)).collect();
         for field in fields {
