@@ -1,6 +1,7 @@
 //! Core library for ASUS ROG Crosshair X870E Motherboard 5-inch LCD Panels.
 
 pub mod animation;
+pub mod animation_catalog;
 pub mod animation_convert;
 pub mod animation_file;
 pub mod animation_model;

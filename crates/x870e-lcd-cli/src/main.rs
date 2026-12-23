@@ -1,3 +1,5 @@
+mod animation;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -105,6 +107,13 @@ enum Commands {
     Assets {
         #[command(subcommand)]
         command: AssetCommands,
+    },
+
+    /// Your own animations: full screen, behind the hardware monitor, at the start and on standby.
+    /// Needs the custom firmware built with ANIM=1, which only exists for the X870E Extreme
+    Animation {
+        #[command(subcommand)]
+        command: animation::AnimationCommands,
     },
 
     /// Run hardware telemetry daemon, updating CPU/GPU/fan stats
@@ -332,6 +341,8 @@ fn main() -> Result<()> {
         }
 
         Commands::Assets { command } => run_assets(command)?,
+
+        Commands::Animation { command } => animation::run(command)?,
 
         Commands::Monitor { interval, layout, mut theme, temp_warning } => {
             let hw_layout: HwLayout = layout.into();
