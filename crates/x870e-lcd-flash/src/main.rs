@@ -26,10 +26,12 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
+mod confirm;
 mod device;
 mod flash;
 mod image;
 
+use confirm::{Console, Extreme, Terminal};
 use device::{Bus, UsbBus};
 use flash::{Panel, BULK_CHUNK_SIZE};
 use image::{Image, Policy};
@@ -56,6 +58,10 @@ struct Cli {
     #[arg(long)]
     no_reboot: bool,
 
+    /// The motherboard, instead of being asked for it. Only `x870e-extreme` is supported
+    #[arg(long, value_parser = confirm::parse_board)]
+    board: Option<Extreme>,
+
     /// Allow custom firmware. The image must pass checks that find many images which cannot
     /// start, but no check can prove that an image starts
     #[arg(long)]
@@ -78,8 +84,13 @@ fn load(cli: &Cli) -> Result<Image> {
     image::check(&cli.firmware.display().to_string(), data, policy)
 }
 
-/// Brings the panel into Update Mode where needed and writes the image.
-fn run(cli: &Cli, image: &Image, bus: &dyn Bus) -> Result<()> {
+/// Asks the user, brings the panel into Update Mode where needed and writes the image.
+fn run(cli: &Cli, image: &Image, bus: &dyn Bus, console: &dyn Console) -> Result<()> {
+    // Before the question, so that the owner of a Glacial is not asked at all
+    flash::find_panel(bus)?;
+    confirm::confirm(console, image, cli.board)?;
+
+    // Again, because the answer can take long
     match flash::find_panel(bus)? {
         Panel::Update => println!("The panel is already in Update Mode (0b05:1c82)."),
         Panel::Normal if cli.no_reboot => {
@@ -106,5 +117,82 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    run(&cli, &image, &UsbBus::new()?)
+    run(&cli, &image, &UsbBus::new()?, &Terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use confirm::tests::{image, MockConsole};
+    use device::{EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID};
+    use flash::tests::{sequence_before, MockBus};
+    use image::Kind;
+
+    fn cli(options: &[&str]) -> Cli {
+        Cli::try_parse_from(["x870e-lcd-flash", "x.bin"].iter().chain(options)).unwrap()
+    }
+
+    fn refused(options: &[&str], bus: &MockBus, console: &MockConsole) -> String {
+        let error = format!("{:#}", run(&cli(options), &image(Kind::Stock), bus, console).unwrap_err());
+        assert!(bus.sent().is_empty(), "{error}");
+        error
+    }
+
+    #[test]
+    fn normal_flash() {
+        let image = image(Kind::Patched);
+        let bus = MockBus::normal();
+        run(&cli(&[]), &image, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        assert!(bus.sent() == sequence_before(&image.data, true));
+
+        // In a script; and with a panel that is already in Update Mode
+        for options in [&["--board", "x870e-extreme"][..], &["--board", "x870e-extreme", "--no-reboot"]] {
+            let bus = MockBus::update();
+            run(&cli(options), &image, &bus, &MockConsole::no_terminal()).unwrap();
+            assert!(bus.sent() == sequence_before(&image.data, false));
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_without_confirmation() {
+        for bus in [MockBus::normal(), MockBus::update()] {
+            assert!(refused(&[], &bus, &MockConsole::new(&["y"])).contains("Not confirmed"));
+            assert!(refused(&[], &bus, &MockConsole::no_terminal()).contains("--board"));
+        }
+    }
+
+    #[test]
+    fn glacial_is_refused_before_the_question() {
+        for bus in [MockBus::default(), MockBus::normal(), MockBus::update()] {
+            let bus = bus.with(|w| w.others = vec![GLACIAL_PRODUCT_ID]);
+            let console = MockConsole::new(&["EXTREME"]);
+            assert!(refused(&[], &bus, &console).contains("GLACIAL"));
+            assert!(console.shown.borrow().is_empty());
+            assert!(refused(&["--board", "x870e-extreme"], &bus, &console).contains("GLACIAL"));
+        }
+    }
+
+    #[test]
+    fn missing_or_unclear_panels_are_refused() {
+        let board = ["--board", "x870e-extreme"];
+        let console = MockConsole::no_terminal();
+        assert!(refused(&board, &MockBus::default(), &console).contains("No panel"));
+        let two = MockBus::update().with(|w| w.others = vec![EXTREME_PRODUCT_ID]);
+        assert!(refused(&board, &two, &console).contains("More than one"));
+        let options = ["--board", "x870e-extreme", "--no-reboot"];
+        assert!(refused(&options, &MockBus::normal(), &console).contains("normal mode"));
+    }
+
+    #[test]
+    fn dangerous_options_are_gone() {
+        for options in [
+            &["--addr", "0x200000"][..],
+            &["--no-fix-checksum"],
+            &["--board", "x870e-glacial"],
+            // Means nothing alone
+            &["--no-recovery-i-accept-the-risk"],
+        ] {
+            assert!(Cli::try_parse_from(["x870e-lcd-flash", "x.bin"].iter().chain(options)).is_err());
+        }
+    }
 }

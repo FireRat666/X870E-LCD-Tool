@@ -50,7 +50,7 @@ struct UsbLink {
 impl UsbBus {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            hid: HidApi::new_without_enumerate()?,
+            hid: HidApi::new()?,
             start: Instant::now(),
         })
     }
