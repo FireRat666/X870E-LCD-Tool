@@ -69,6 +69,10 @@ pub struct Model {
     /// Which state requests (counted from 0) get no reply
     pub lose_state: fn(u64) -> bool,
 
+    /// Whether it answers the query for its screen
+    pub tells_screen: bool,
+
+    screen: [u8; 3],
     screen_from: Option<Duration>,
     receiving: Option<Frame>,
     ready: VecDeque<Frame>,
@@ -112,6 +116,8 @@ impl Model {
             version: 2,
             last_seq: 0,
             lose_state: |_| false,
+            tells_screen: true,
+            screen: [0x14, 0, 0],
             screen_from: None,
             receiving: None,
             ready: VecDeque::new(),
@@ -184,6 +190,7 @@ impl Model {
 
     fn reset(&mut self) {
         (self.receiving, self.drawing, self.screen_from) = (None, None, None);
+        self.screen = [0x14, 0, 0];
         (self.event_number, self.last_seq) = (0, 0);
         self.open.clear();
         self.recent_seqs.clear();
@@ -251,11 +258,16 @@ impl Model {
         match (r[0], r[1], r[2]) {
             (0xec, 0x51, mode) => {
                 self.modes.push([r[1], r[2], r[3]]);
+                self.screen = [r[2], r[3], r[4]];
                 self.drop_waiting(now, 0x14);
                 if let Some(d) = self.drawing.take() {
                     self.event(now, &d.frame, 1, 0x14);
                 }
                 self.screen_from = (mode == 0x20).then_some(now + ms(300));
+            }
+            (0xec, 0xd0, _) if self.tells_screen => {
+                let [screen, a, b] = self.screen;
+                self.reply(&[0xec, 0x50, 0, 1, 0x33, screen, a, b, 1]);
             }
             (0xec, 0x7e, _) if self.firmware == Firmware::Stock => self.reply(&[0xec, 0x7e, 1]),
             (0xec, 0x7e, 0) => {

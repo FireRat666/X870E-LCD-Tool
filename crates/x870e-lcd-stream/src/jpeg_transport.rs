@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 use x870e_lcd_core::jpeg_stream::{
-    self, cancel_and_get_state, is_after, packet_announce, packet_cancel, packet_state, query_support,
+    self, cancel_and_get_state, is_after, packet_announce, packet_cancel, packet_state, query_screen, query_support,
     AnnounceReply, Capabilities, FrameEvent, Ledger, Message, Outcome, PanelLink, Reason, ReplyStatus, State,
     Support,
 };
@@ -275,7 +275,13 @@ impl<L: PanelLink> JpegTransport<L> {
         // are still open. Their numbers are not used here, so their events fit no frame.
         let ledger = cancel_and_get_state(&mut link)?.ledger;
         link.write_report(&protocol::packet_sync())?;
-        link.write_report(&protocol::packet_set_mode(DisplayMode::FrameStream))?;
+        // The command builds the screen again when it is shown already: the picture turns black
+        // and frames announced just after it are lost. All frames sent here are whole ones, so
+        // the first one is good in both cases.
+        let stream_screen = protocol::packet_set_mode(DisplayMode::FrameStream);
+        if query_screen(&mut link)? != Some(stream_screen[2]) {
+            link.write_report(&stream_screen)?;
+        }
         let now = self.clock.now();
         self.capabilities = capabilities;
         self.refresh = Duration::from_secs_f64(1e3 / f64::from(refresh_mhz));

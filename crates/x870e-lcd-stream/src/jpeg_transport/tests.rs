@@ -229,7 +229,16 @@ fn events_of_an_earlier_stream_are_ignored() {
     let run = play(&panel, 30, 10, 250_000);
     run.result.unwrap();
     assert_eq!((run.transport.failed, run.transport.lost_events), (0, 0));
-    assert!(rate(&panel.model.lock().unwrap(), 2, 10) > 29.0);
+    let model = panel.model.lock().unwrap();
+    assert!(rate(&model, 2, 10) > 29.0);
+    assert_eq!(model.modes, [[0x51, 0x20, 0], [0x51, 0x11, 0]], "the stream screen is not built again");
+}
+
+#[test]
+fn a_panel_that_does_not_tell_its_screen_is_switched() {
+    let panel = Panel::new(|m| m.tells_screen = false);
+    play(&panel, 30, 3, 250_000).result.unwrap();
+    assert_eq!(panel.model.lock().unwrap().modes[0], [0x51, 0x20, 0]);
 }
 
 #[test]

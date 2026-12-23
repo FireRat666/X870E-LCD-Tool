@@ -399,6 +399,16 @@ pub fn cancel_and_get_state(link: &mut dyn ReportLink) -> Result<State, LcdError
     }
 }
 
+/// The number of the screen that the panel shows (query `D0`), as in command `51`: 0x20 is the
+/// stream screen. `None`: no answer.
+pub fn query_screen(link: &mut dyn ReportLink) -> Result<Option<u8>, LcdError> {
+    let mut packet = new_packet();
+    packet[1] = 0xd0;
+    // The reply always has 01 33 before the screen.
+    let reply = request(link, &packet, |r| r[2..5] == [0, 1, 0x33])?;
+    Ok(reply.map(|r| r[5]))
+}
+
 pub const DIAGNOSTIC_PAGES: u8 = 6;
 
 /// One page of diagnostics: 15 values, the unused ones 0
