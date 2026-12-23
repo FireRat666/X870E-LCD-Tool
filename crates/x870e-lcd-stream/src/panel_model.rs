@@ -1,4 +1,4 @@
-//! A model of the custom firmware for tests, written from its protocol: buffers, order,
+//! A model of the custom firmware for tests, written from its protocol (version 2): buffers, order,
 //! refusals and events, in the time of the fake clock. It never opens a device.
 
 use std::collections::VecDeque;
@@ -60,22 +60,34 @@ pub struct Model {
     pub buffer_size: usize,
     /// No device in this time
     pub unplugged: Option<(Duration, Duration)>,
+    /// It has power while it is unplugged, so it keeps its frames and events.
+    pub keeps_power: bool,
+    /// Protocol version it reports
+    pub version: u8,
+    /// The newest accepted `seq`
+    pub last_seq: u16,
+    /// Which state requests (counted from 0) get no reply
+    pub lose_state: fn(u64) -> bool,
 
     screen_from: Option<Duration>,
     receiving: Option<Frame>,
     ready: VecDeque<Frame>,
     drawing: Option<Drawing>,
     next_refresh: Duration,
-    reports: VecDeque<Report>,
+    replies: VecDeque<Report>,
+    event_reports: VecDeque<Report>,
+    event_number: u16,
 
     pub announcements: u64,
     pub accepted: u64,
     pub transfers: u64,
     pub events: u64,
+    pub states: u64,
     pub connections: u64,
-    /// Accepted frames without an event, and the most there ever were
-    open_frames: usize,
+    /// Accepted frames that have not ended, and the most there ever were
+    open: Vec<u16>,
     pub most_open_frames: usize,
+    recent_seqs: VecDeque<u16>,
     /// When each frame was shown, and its data
     pub shown: Vec<(Duration, Vec<u8>)>,
     pub modes: Vec<[u8; 3]>,
@@ -96,19 +108,27 @@ impl Model {
             memory_ok: true,
             buffer_size: BUFFER_SIZE,
             unplugged: None,
+            keeps_power: false,
+            version: 2,
+            last_seq: 0,
+            lose_state: |_| false,
             screen_from: None,
             receiving: None,
             ready: VecDeque::new(),
             drawing: None,
             next_refresh: ms(7),
-            reports: VecDeque::new(),
+            replies: VecDeque::new(),
+            event_reports: VecDeque::new(),
+            event_number: 0,
             announcements: 0,
             accepted: 0,
             transfers: 0,
             events: 0,
+            states: 0,
             connections: 0,
-            open_frames: 0,
+            open: Vec::new(),
             most_open_frames: 0,
+            recent_seqs: VecDeque::new(),
             shown: Vec::new(),
             modes: Vec::new(),
         }
@@ -118,9 +138,23 @@ impl Model {
         BUFFERS - usize::from(self.receiving.is_some()) - self.ready.len() - usize::from(self.drawing.is_some())
     }
 
+    /// Number, newest frame and list of open frames, as in events and the state.
+    fn ledger(&self) -> [u8; 21] {
+        let mut ledger = [0; 21];
+        ledger[..2].copy_from_slice(&self.event_number.to_le_bytes());
+        ledger[2..4].copy_from_slice(&self.last_seq.to_le_bytes());
+        ledger[4] = self.open.len() as u8;
+        for (to, seq) in ledger[5..].chunks_mut(2).zip(&self.open) {
+            to.copy_from_slice(&seq.to_le_bytes());
+        }
+        ledger
+    }
+
     fn event(&mut self, at: Duration, frame: &Frame, status: u8, reason: u8) {
-        self.open_frames -= 1;
+        let at_open = self.open.iter().position(|seq| *seq == frame.seq).expect("one event for each frame");
+        self.open.remove(at_open);
         self.events += 1;
+        self.event_number = self.event_number.wrapping_add(1);
         if (self.lose_event)(self.events - 1) {
             return;
         }
@@ -132,7 +166,11 @@ impl Model {
         report[6] = reason;
         let time = at.saturating_sub(frame.announced).as_micros() as u32;
         report[8..12].copy_from_slice(&time.to_le_bytes());
-        self.reports.push_back(report);
+        report[12..33].copy_from_slice(&self.ledger());
+        if self.event_reports.len() == 32 {
+            self.event_reports.pop_front();
+        }
+        self.event_reports.push_back(report);
     }
 
     fn drop_waiting(&mut self, at: Duration, reason: u8) {
@@ -145,15 +183,23 @@ impl Model {
     }
 
     fn reset(&mut self) {
-        (self.receiving, self.drawing, self.screen_from, self.open_frames) = (None, None, None, 0);
+        (self.receiving, self.drawing, self.screen_from) = (None, None, None);
+        (self.event_number, self.last_seq) = (0, 0);
+        self.open.clear();
+        self.recent_seqs.clear();
         self.ready.clear();
-        self.reports.clear();
+        self.replies.clear();
+        self.event_reports.clear();
     }
 
     fn present(&mut self, now: Duration) -> bool {
         match self.unplugged {
             Some((from, _)) if now >= from => {
-                self.reset();
+                if !self.keeps_power {
+                    self.reset();
+                } else if let Some(frame) = self.receiving.take() {
+                    self.event(now, &frame, 1, 0x15);
+                }
                 false
             }
             _ => true,
@@ -198,8 +244,7 @@ impl Model {
     fn reply(&mut self, bytes: &[u8]) {
         let mut report = [0; 65];
         report[..bytes.len()].copy_from_slice(bytes);
-        // Replies come before events.
-        self.reports.push_front(report);
+        self.replies.push_back(report);
     }
 
     fn command(&mut self, now: Duration, r: &Report) {
@@ -207,18 +252,24 @@ impl Model {
             (0xec, 0x51, mode) => {
                 self.modes.push([r[1], r[2], r[3]]);
                 self.drop_waiting(now, 0x14);
+                if let Some(d) = self.drawing.take() {
+                    self.event(now, &d.frame, 1, 0x14);
+                }
                 self.screen_from = (mode == 0x20).then_some(now + ms(300));
             }
             (0xec, 0x7e, _) if self.firmware == Firmware::Stock => self.reply(&[0xec, 0x7e, 1]),
             (0xec, 0x7e, 0) => {
-                let mut reply = vec![0xec, 0x7e, 0, 1, BUFFERS as u8];
+                let mut reply = vec![0xec, 0x7e, 0, 0, self.version, BUFFERS as u8];
+                if self.version == 1 {
+                    reply.remove(3);
+                }
                 reply.extend((self.buffer_size as u32).to_le_bytes());
                 reply.extend([0xd0, 2, 0, 5, 16, 3, if self.memory_ok { 0 } else { 9 }]);
                 reply.extend(((1e6 / self.refresh.as_secs_f64() / 1e3) as u32).to_le_bytes());
                 self.reply(&reply);
             }
             (0xec, 0x7e, 1) => {
-                let mut reply = vec![0xec, 0x7e, 0, r[3]];
+                let mut reply = vec![0xec, 0x7e, 0, 1, r[3]];
                 if r[3] == 0 {
                     reply.extend((self.accepted as u32).to_le_bytes());
                     reply.extend((self.shown.len() as u32).to_le_bytes());
@@ -227,8 +278,18 @@ impl Model {
             }
             (0xec, 0x7e, 2) => {
                 self.drop_waiting(now, 0x13);
-                self.reply(&[0xec, 0x7e, 0]);
+                self.reply(&[0xec, 0x7e, 0, 2]);
             }
+            (0xec, 0x7e, 4) => {
+                self.states += 1;
+                if !(self.lose_state)(self.states - 1) {
+                    let mut reply = vec![0xec, 0x7e, 0, 4];
+                    reply.extend(self.ledger());
+                    reply.extend([self.event_reports.len() as u8, self.free() as u8]);
+                    self.reply(&reply);
+                }
+            }
+            (0xec, 0x7e, request) => self.reply(&[0xec, 0x7e, 2, request]),
             (0xec, 0x7f, 4) => self.announce(now, r),
             (0xec, 0x7f, _) => panic!("only JPEG frames are expected"),
             _ => {}
@@ -270,8 +331,14 @@ impl Model {
             let seq = u16::from_le_bytes(seq);
             self.receiving = Some(Frame { seq, announced: now, length, data: Vec::new(), last_data: now });
             self.accepted += 1;
-            self.open_frames += 1;
-            self.most_open_frames = self.most_open_frames.max(self.open_frames);
+            assert!(!self.recent_seqs.contains(&seq), "seq {seq} used again within 64 frames");
+            self.recent_seqs.push_back(seq);
+            if self.recent_seqs.len() > 64 {
+                self.recent_seqs.pop_front();
+            }
+            self.last_seq = seq;
+            self.open.push(seq);
+            self.most_open_frames = self.most_open_frames.max(self.open.len());
         }
         if !(self.lose_reply)(self.announcements - 1) {
             let l = if status == 0 { [r[3], r[4], r[5], r[6]] } else { [0; 4] };
@@ -306,8 +373,8 @@ impl Panel {
         let now = self.clock.now();
         if let Some((from, to)) = model.unplugged {
             if now >= to {
+                model.present(now);
                 model.unplugged = None;
-                model.reset();
             } else if now >= from {
                 return Err(LcdError::NotFound(0x0b05, 0x1c83));
             }
@@ -346,7 +413,8 @@ impl ReportLink for ModelLink {
         loop {
             let next = {
                 let mut model = self.model()?;
-                if let Some(report) = model.reports.pop_front() {
+                // Replies come before events.
+                if let Some(report) = model.replies.pop_front().or_else(|| model.event_reports.pop_front()) {
                     return Ok(Some(report));
                 }
                 model.next_refresh

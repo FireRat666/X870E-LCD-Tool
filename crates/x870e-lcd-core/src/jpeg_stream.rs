@@ -1,5 +1,5 @@
 //! Messages of the JPEG frame stream, an extension of the custom panel firmware (protocol
-//! version 1). The stock firmware answers all of them with "unknown command".
+//! version 2). The stock firmware answers all of them with "unknown command".
 //!
 //! Offsets count from the report ID, as in the byte strings of the firmware's documents.
 
@@ -11,10 +11,15 @@ use crate::protocol::{new_packet, PACKET_LEN, REPORT_ID};
 
 pub type Report = [u8; PACKET_LEN];
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const CMD_STREAM: u8 = 0x7e;
 pub const CMD_TRANSFER: u8 = 0x7f;
 const TRANSFER_JPEG: u8 = 0x04;
+const REQUEST_CAPABILITIES: u8 = 0;
+const REQUEST_DIAGNOSTICS: u8 = 1;
+const REQUEST_CANCEL: u8 = 2;
+const REQUEST_RESET: u8 = 3;
+const REQUEST_STATE: u8 = 4;
 const EVENT_REPORT_ID: u8 = 0xee;
 const EVENT_STREAM: u8 = 0x21;
 
@@ -50,8 +55,11 @@ pub enum ReplyStatus {
     Ok,
     /// The firmware does not have this command.
     Unknown,
+    /// The request is bad or not possible now: repeating it does not help.
     Refused,
     Busy,
+    /// USB did not start the transfer (only for reading the flash): try again.
+    NotStarted,
 }
 
 impl ReplyStatus {
@@ -60,6 +68,7 @@ impl ReplyStatus {
             0 => Self::Ok,
             1 => Self::Unknown,
             3 => Self::Busy,
+            4 => Self::NotStarted,
             _ => Self::Refused,
         }
     }
@@ -131,16 +140,20 @@ pub struct Capabilities {
 }
 
 pub fn packet_capabilities() -> Report {
-    stream_request(0, 0)
+    stream_request(REQUEST_CAPABILITIES, 0)
 }
 
 /// Forgets the frame being received and those that wait.
 pub fn packet_cancel() -> Report {
-    stream_request(2, 0)
+    stream_request(REQUEST_CANCEL, 0)
 }
 
 pub fn packet_reset_statistics() -> Report {
-    stream_request(3, 0)
+    stream_request(REQUEST_RESET, 0)
+}
+
+pub fn packet_state() -> Report {
+    stream_request(REQUEST_STATE, 0)
 }
 
 fn stream_request(request: u8, page: u8) -> Report {
@@ -177,6 +190,61 @@ pub enum Outcome {
     Error,
 }
 
+/// Most frames that can be accepted and not ended
+const MAX_OPEN: usize = 8;
+/// A `seq` must not be used again within this many frames.
+pub const SEQ_WINDOW: u16 = 64;
+
+/// Which frames had not ended at one moment. Every event and the state have it, so that a
+/// lost event is noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ledger {
+    /// Running number of the newest event
+    pub number: u16,
+    /// The newest accepted frame. 0 if there was none, which is also a valid number.
+    pub last: u16,
+    open: [u16; MAX_OPEN],
+    open_count: u8,
+}
+
+impl Ledger {
+    fn parse(report: &Report, at: usize) -> Self {
+        Self {
+            number: u16_at(report, at),
+            last: u16_at(report, at + 2),
+            open: std::array::from_fn(|i| u16_at(report, at + 5 + 2 * i)),
+            open_count: report[at + 4].min(MAX_OPEN as u8),
+        }
+    }
+
+    /// Accepted frames that had not ended, oldest first
+    pub fn open(&self) -> &[u16] {
+        &self.open[..self.open_count.into()]
+    }
+
+    /// Whether frame `seq`, which the panel accepted, had ended by then. False for a frame
+    /// that was announced later.
+    pub fn has_ended(&self, seq: u16) -> bool {
+        self.last.wrapping_sub(seq) < SEQ_WINDOW && !self.open().contains(&seq)
+    }
+}
+
+/// Whether event number `a` comes after `b`. The numbers wrap.
+pub fn is_after(a: u16, b: u16) -> bool {
+    a.wrapping_sub(b) as i16 > 0
+}
+
+/// The answer to [`packet_state`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub ledger: Ledger,
+    /// Events that USB does not have yet. They may follow this reply.
+    pub waiting: u8,
+    pub free: u8,
+    pub events_lost: u32,
+    pub replies_lost: u32,
+}
+
 /// The end of an accepted frame
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameEvent {
@@ -186,6 +254,8 @@ pub struct FrameEvent {
     pub reason: Reason,
     /// Since the announcement
     pub time: Duration,
+    /// `ledger.number` is the number of this event.
+    pub ledger: Ledger,
 }
 
 /// An input report that belongs to the stream
@@ -193,6 +263,7 @@ pub struct FrameEvent {
 pub enum Message {
     Announced(AnnounceReply),
     Event(FrameEvent),
+    State(State),
 }
 
 impl Message {
@@ -204,6 +275,13 @@ impl Message {
                 free: report[9],
                 reason: Reason(report[10]),
             })),
+            (REPORT_ID, CMD_STREAM) if report[2] == 0 && report[3] == REQUEST_STATE => Some(Self::State(State {
+                ledger: Ledger::parse(report, 4),
+                waiting: report[25],
+                free: report[26],
+                events_lost: u32_at(report, 27),
+                replies_lost: u32_at(report, 31),
+            })),
             (EVENT_REPORT_ID, EVENT_STREAM) => Some(Self::Event(FrameEvent {
                 seq: u16_at(report, 2),
                 outcome: match report[4] {
@@ -214,6 +292,7 @@ impl Message {
                 free: report[5],
                 reason: Reason(report[6]),
                 time: Duration::from_micros(u32_at(report, 8).into()),
+                ledger: Ledger::parse(report, 12),
             })),
             _ => None,
         }
@@ -239,7 +318,7 @@ pub fn request(
     packet: &Report,
     fits: impl Fn(&Report) -> bool,
 ) -> Result<Option<Report>, LcdError> {
-    // Replies to 7E do not repeat the request. An old one must not be taken for the new.
+    // An old reply must not be taken for the new one, and stock does not repeat the request.
     drain_reports(link)?;
     for _ in 0..3 {
         link.write_report(packet)?;
@@ -264,38 +343,76 @@ pub enum Support {
     NoAnswer,
 }
 
+/// Version 1 had no request number in its replies, so everything is one byte earlier. The
+/// picture size tells it from a late reply to another request of version 2.
+fn is_version_1(r: &Report) -> bool {
+    r[2] == 0 && r[3] == 1 && (u16_at(r, 9), u16_at(r, 11)) == (720, 1280)
+}
+
+/// The caller must look at the version: other versions mean something else by all later
+/// messages.
 pub fn query_support(link: &mut dyn ReportLink) -> Result<Support, LcdError> {
-    let Some(r) = request(link, &packet_capabilities(), |r| r[2] != 0 || r[3] != 0)? else {
+    // A version of 0 is a late reply of version 1 to another request.
+    let fits = |r: &Report| match r[2] {
+        0 => r[3] == REQUEST_CAPABILITIES && r[4] != 0 || is_version_1(r),
+        _ => is_refusal_of(r, REQUEST_CAPABILITIES),
+    };
+    let Some(r) = request(link, &packet_capabilities(), fits)? else {
         return Ok(Support::NoAnswer);
     };
-    if ReplyStatus::from_byte(r[2]) != ReplyStatus::Ok {
+    if r[2] != 0 {
         return Ok(Support::No);
     }
+    let at = if is_version_1(&r) { 3 } else { 4 };
     Ok(Support::Yes(Capabilities {
-        version: r[3],
-        buffers: r[4],
-        buffer_size: u32_at(&r, 5),
-        width: u16_at(&r, 9),
-        height: u16_at(&r, 11),
-        align: r[13],
-        features: r[14],
-        reason: Reason(r[15]),
-        refresh_mhz: u32_at(&r, 16),
+        version: r[at],
+        buffers: r[at + 1],
+        buffer_size: u32_at(&r, at + 2),
+        width: u16_at(&r, at + 6),
+        height: u16_at(&r, at + 8),
+        align: r[at + 10],
+        features: r[at + 11],
+        reason: Reason(r[at + 12]),
+        refresh_mhz: u32_at(&r, at + 13),
     }))
+}
+
+/// Stock's "unknown command" does not repeat the request, the custom firmware does.
+fn is_refusal_of(r: &Report, request: u8) -> bool {
+    r[2] == 1 || r[2] != 0 && r[3] == request
+}
+
+fn no_answer(what: &str) -> LcdError {
+    LcdError::Panel(format!("no answer to the request {what}"))
+}
+
+/// Prepares for a new stream: the panel forgets the frames of an earlier one. Events up to
+/// the number in the answer, and those of the frames in its list, belong to that one.
+pub fn cancel_and_get_state(link: &mut dyn ReportLink) -> Result<State, LcdError> {
+    let fits = |request| move |r: &Report| r[2] == 0 && r[3] == request;
+    request(link, &packet_cancel(), fits(REQUEST_CANCEL))?.ok_or_else(|| no_answer("to cancel"))?;
+    let reply = request(link, &packet_state(), fits(REQUEST_STATE))?;
+    match reply.as_ref().and_then(Message::parse) {
+        Some(Message::State(state)) => Ok(state),
+        _ => Err(no_answer("for the state")),
+    }
 }
 
 pub const DIAGNOSTIC_PAGES: u8 = 6;
 
 /// One page of diagnostics: 15 values, the unused ones 0
 pub fn query_diagnostics(link: &mut dyn ReportLink, page: u8) -> Result<[u32; 15], LcdError> {
-    let fits = |r: &Report| r[2] != 0 || r[3] == page;
-    let Some(r) = request(link, &stream_request(1, page), fits)? else {
+    let fits = |r: &Report| match r[2] {
+        0 => r[3] == REQUEST_DIAGNOSTICS && r[4] == page,
+        _ => is_refusal_of(r, REQUEST_DIAGNOSTICS),
+    };
+    let Some(r) = request(link, &stream_request(REQUEST_DIAGNOSTICS, page), fits)? else {
         return Err(LcdError::Panel(format!("no answer to the request for diagnostics page {page}")));
     };
     if r[2] != 0 {
         return Err(LcdError::Panel(format!("the firmware has no diagnostics page {page}")));
     }
-    Ok(std::array::from_fn(|i| u32_at(&r, 4 + 4 * i)))
+    Ok(std::array::from_fn(|i| u32_at(&r, 5 + 4 * i)))
 }
 
 fn microseconds(us: u32) -> String {
@@ -330,6 +447,7 @@ pub fn describe_diagnostics(pages: &[[u32; 15]; DIAGNOSTIC_PAGES as usize]) -> S
     line("late swaps", format!("{} (each repeats a picture)", c[8]));
     line("forced swaps", format!("{}{}", c[9], if c[9] == 0 { "" } else { " (should be 0: these can tear)" }));
     line("lost events", c[10].to_string());
+    line("lost replies", c[12].to_string());
 
     lines.push(format!("\nTimes{:<25}{:>8}{:>12}{:>12}{:>12}", "", "count", "min", "average", "max"));
     let names = [
@@ -407,15 +525,40 @@ mod tests {
 
     #[test]
     fn capabilities_are_read() {
-        let mut answer = vec![0xec, 0x7e, 0, 1, 4, 0, 0, 8, 0, 0xd0, 2, 0, 5, 16, 3, 0];
+        let mut answer = vec![0xec, 0x7e, 0, 0, 2, 4, 0, 0, 8, 0, 0xd0, 2, 0, 5, 16, 3, 0];
         answer.extend(29_780u32.to_le_bytes());
-        let mut link = Script::new([None, Some(answer)]);
+        let late = Some(vec![0xec, 0x7e, 0, 4, 9, 0]);
+        let mut link = Script::new([late, Some(answer.clone())]);
         let Support::Yes(c) = query_support(&mut link).unwrap() else { panic!() };
-        assert_eq!((c.version, c.buffers, c.buffer_size), (1, 4, 524_288));
+        assert_eq!((c.version, c.buffers, c.buffer_size), (2, 4, 524_288));
         assert_eq!((c.width, c.height, c.align, c.features), (720, 1280, 16, 3));
         assert_eq!((c.reason, c.refresh_mhz), (Reason::NONE, 29_780));
         assert_eq!(link.requests.len(), 2, "asked again after a lost reply");
         assert_eq!(link.requests[0][..4], [0xec, 0x7e, 0, 0]);
+
+        // Version 1 had no request in byte 3.
+        answer.remove(3);
+        answer[3] = 1;
+        let Support::Yes(c) = query_support(&mut Script::new([Some(answer)])).unwrap() else { panic!() };
+        assert_eq!((c.version, c.buffers, c.buffer_size, c.refresh_mhz), (1, 4, 524_288, 29_780));
+    }
+
+    #[test]
+    fn state_and_ledger() {
+        let mut state = vec![0xec, 0x7e, 0, 4, 1, 0, 2, 0, 2, 0xff, 0xff, 2, 0];
+        state.resize(25, 0);
+        state.extend([3, 2, 7, 0, 0, 0, 8, 0, 0, 0]);
+        let cancelled = Some(vec![0xec, 0x7e, 0, 2]);
+        let mut link = Script::new([cancelled, Some(state)]);
+        let state = cancel_and_get_state(&mut link).unwrap();
+        assert_eq!(link.requests.iter().map(|r| r[2]).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!((state.waiting, state.free, state.events_lost, state.replies_lost), (3, 2, 7, 8));
+        let ledger = state.ledger;
+        assert_eq!((ledger.number, ledger.last, ledger.open()), (1, 2, &[0xffff, 2][..]));
+        assert!(ledger.has_ended(0xfffe) && ledger.has_ended(0) && ledger.has_ended(1));
+        assert!(!ledger.has_ended(0xffff) && !ledger.has_ended(2), "in the list");
+        assert!(!ledger.has_ended(3), "not accepted yet");
+        assert!(is_after(1, 0xffff) && !is_after(0xffff, 1) && !is_after(1, 1));
     }
 
     #[test]
@@ -437,12 +580,14 @@ mod tests {
         assert_eq!(Message::parse(&report), Some(Message::Announced(expected)));
 
         report[..12].copy_from_slice(&[0xee, 0x21, 5, 1, 1, 4, 0x10, 0, 0x10, 0x27, 0, 0]);
+        report[12..19].copy_from_slice(&[9, 0, 6, 1, 1, 6, 1]);
         let expected = FrameEvent {
             seq: 0x105,
             outcome: Outcome::Dropped,
             free: 4,
             reason: Reason::REPLACED,
             time: Duration::from_millis(10),
+            ledger: Ledger { number: 9, last: 0x106, open: [0x106, 0, 0, 0, 0, 0, 0, 0], open_count: 1 },
         };
         assert_eq!(Message::parse(&report), Some(Message::Event(expected)));
         assert_eq!(Message::parse(&[0xec; PACKET_LEN]), None);
@@ -453,17 +598,19 @@ mod tests {
         let mut pages = [[0; 15]; 6];
         pages[0][0] = 100;
         pages[0][5] = 20_000_000;
+        pages[0][12] = 321;
         pages[1][..8].copy_from_slice(&[100, 8_000, 10_000, 12_000, 100, 900, 9_500, 20_000]);
         pages[4][..8].copy_from_slice(&[600_000_000, 300_000_000, 0, 0, 0, 0, 0, 29_780]);
         let text = describe_diagnostics(&pages);
-        for part in ["20.0 MB", "900 us", "9.5 ms", "20.0 MB/s", "600.00 MHz", "high speed", "29.78 Hz"] {
+        for part in ["321", "20.0 MB", "900 us", "9.5 ms", "20.0 MB/s", "600.00 MHz", "high speed", "29.78 Hz"] {
             assert!(text.contains(part), "{part} is not in\n{text}");
         }
 
-        let mut answer = vec![0xec, 0x7e, 0, 4];
+        let mut answer = vec![0xec, 0x7e, 0, 1, 4];
         answer.extend(600_000_000u32.to_le_bytes());
-        let old = Some(vec![0xec, 0x7e, 0, 0]);
+        let old = Some(vec![0xec, 0x7e, 0, 1, 0]);
         let values = query_diagnostics(&mut Script::new([old, Some(answer)]), 4).unwrap();
         assert_eq!(values[..2], [600_000_000, 0]);
+        assert!(query_diagnostics(&mut Script::new([Some(vec![0xec, 0x7e, 2, 1, 9])]), 9).is_err());
     }
 }

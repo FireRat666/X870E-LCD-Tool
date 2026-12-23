@@ -275,6 +275,12 @@ fn other_firmware_gets_raw_frames() {
     let panel = Panel::new(|m| m.memory_ok = false);
     let (mode, _) = choose_mode(&mut panel.connect().unwrap()).unwrap();
     assert!(mode.message().contains("external memory"), "{}", mode.message());
+
+    let panel = Panel::new(|m| m.version = 1);
+    let (mode, _) = choose_mode(&mut panel.connect().unwrap()).unwrap();
+    assert!(mode.message().contains("Sending raw frames") && mode.message().contains("version 1"), "{}", mode.message());
+    let error = crate::diagnostics(&mut panel.connect().unwrap(), false).unwrap_err().to_string();
+    assert!(error.contains("version 1"), "{error}");
 }
 
 #[test]

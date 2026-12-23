@@ -313,7 +313,7 @@ impl<L: PanelLink> JpegTransport<L> {
             Ok(Some(report)) => match Message::parse(&report) {
                 Some(Message::Announced(reply)) => return Ok(Some(reply)),
                 Some(Message::Event(event)) => self.on_event(event)?,
-                None => {}
+                Some(Message::State(_)) | None => {}
             },
             Err(e) => self.disconnected(e),
         }
@@ -465,7 +465,7 @@ impl<L: PanelLink> JpegTransport<L> {
                     bail!("The panel left its stream screen: another program changed what it shows");
                 }
             },
-            (ReplyStatus::Refused, reason) => bail!("The panel refused a frame: {reason}"),
+            (ReplyStatus::Refused | ReplyStatus::NotStarted, reason) => bail!("The panel refused a frame: {reason}"),
             // Only after a frame whose data did not arrive completely
             (ReplyStatus::Busy, Reason::RECEIVING) => self.cancel(),
             (ReplyStatus::Busy, reason) => debug!("Busy: {reason}"),
@@ -522,7 +522,7 @@ impl<L: PanelLink> JpegTransport<L> {
 /// Whether this program can use the stream, or why not
 pub fn check_capabilities(c: &Capabilities) -> Result<(), String> {
     if c.version != jpeg_stream::VERSION {
-        return Err(format!("its JPEG stream has version {}, this program knows version {}", c.version, jpeg_stream::VERSION));
+        return Err(format!("its JPEG stream has version {}, this program knows version {} (update the older of the two)", c.version, jpeg_stream::VERSION));
     }
     if c.reason != Reason::NONE {
         return Err(format!("its JPEG stream cannot work: {}", c.reason));

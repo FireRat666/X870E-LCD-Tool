@@ -354,6 +354,13 @@ fn diagnostics(link: &mut dyn ReportLink, reset: bool) -> Result<String> {
         Support::No => bail!("The panel's firmware has no diagnostics: they need the custom firmware built with STREAM=1"),
         Support::NoAnswer => bail!("The panel does not answer"),
     };
+    if c.version != jpeg_stream::VERSION {
+        bail!(
+            "The panel's JPEG stream has version {}, this program knows version {}. Update the older of the two",
+            c.version,
+            jpeg_stream::VERSION
+        );
+    }
     let mut text = format!(
         "JPEG stream version {}: {}x{}, {} buffers of {} KB\nState: {}\n\n",
         c.version,
