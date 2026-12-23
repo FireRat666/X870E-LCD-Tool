@@ -272,7 +272,12 @@ journalctl --user -u x870e-lcd.service -f
 
 ## Live Screen Streaming (`x870e-lcd-stream`)
 
-Stream custom 720×1280 content directly to the onboard LCD panel at ~2.0 FPS with zero tearing (requires the patched firmware).
+Stream custom 720×1280 content directly to the onboard LCD panel, without tearing at about 2 to 2.5 frames per second (requires the patched firmware).
+
+- **Videos play at their real speed.** Whenever the panel is ready it gets the newest frame, and the frames in between are left out. The tool measures how long a frame takes to send, so the rate follows from what the connection can take.
+- **Wait after each frame** (`--pacing-ms`, 200 or 250 ms by default). The firmware does not say when it has drawn a frame, and a frame that arrives too early overwrites the picture being drawn. Shorter waits give more frames per second but can tear; the tool then shows a warning.
+- **Unchanged pictures are not sent again**, except once every 30 seconds.
+- The CLI and the GUI show the real frame rate, the highest rate possible with the measured transfer time, and the dropped and unchanged frames.
 
 ### 1. Interactive Desktop GUI
 Launch the graphical streaming console:
@@ -284,7 +289,8 @@ Launch the graphical streaming console:
 - **Live 720×1280 Preview**: Renders real-time WYSIWYG display preview.
 - **Source Selection**: Switch between Live System Dashboard, Test Patterns, and Custom Images.
 - **Visual Customization**: Choose between themes (ROG Red, Cyber Cyan, Matrix Green, Amber Gold, Neon Purple) and customize dashboard titles.
-- **Hardware Pacing Slider**: Control settling delays (250ms default for rock-solid tear-free playback).
+- **Video Playback**: Pause, restart and change the position; the video goes on where it was when you change scaling or rotation.
+- **Hardware Pacing Slider**: The wait after each frame (250 ms by default). Less than 200 ms has to be allowed first, because it may tear.
 
 ### 2. Headless Telemetry Dashboard (CLI)
 Run a live system dashboard headlessly with real-time CPU, GPU, RAM, clock, and load metrics:
@@ -304,9 +310,16 @@ Run a live system dashboard headlessly with real-time CPU, GPU, RAM, clock, and 
 ```
 
 ### 4. Stream Video / Animations with FFmpeg
-Pipe any video or animated GIF straight from `ffmpeg` into `x870e-lcd-stream pipe`:
+Video files play directly (needs `ffmpeg` and `ffprobe`):
+```bash
+./target/release/x870e-lcd-stream video my_video.mp4 --scale fill
+```
+Or pipe raw frames into `x870e-lcd-stream pipe`. Each frame counts as due when it arrives, so the
+writing program has to keep the time (`-re`). If it writes as fast as it can, give the frame rate
+with `--fps` instead:
 ```bash
 ffmpeg -re -i my_video.mp4 -vf "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280" -f rawvideo -pix_fmt bgra - | ./target/release/x870e-lcd-stream pipe
+ffmpeg -i my_video.mp4 -vf "fps=30,scale=720:1280" -f rawvideo -pix_fmt bgra - | ./target/release/x870e-lcd-stream pipe --fps 30
 ```
 
 ---
