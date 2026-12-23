@@ -5,8 +5,9 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, info};
 
+use crate::jpeg_stream::{PanelLink, Report, ReportLink};
 use crate::protocol::{
-    self, upload, DisplayMode, HwLayout, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_OUT,
+    self, upload, DisplayMode, HwLayout, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_IN, BULK_EP_OUT,
     CUSTOM_SLOT_COUNT, LCD_PRODUCT_ID, PACKET_LEN,
 };
 
@@ -27,6 +28,8 @@ pub enum LcdError {
     UploadTimeout(&'static str),
     #[error("Slot {0} does not exist: the panel has the custom image slots 0 to {max}", max = CUSTOM_SLOT_COUNT - 1)]
     InvalidSlot(u8),
+    #[error("Panel: {0}")]
+    Panel(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -45,26 +48,86 @@ pub struct LcdDevice {
     usb_handle: rusb::DeviceHandle<rusb::GlobalContext>,
 }
 
+/// Opens the HID control channel. Other programs can use it at the same time.
+fn open_hid() -> Result<hidapi::HidDevice, LcdError> {
+    let hid_api = hidapi::HidApi::new()?;
+
+    let mut target_device_info = None;
+    for dev in hid_api.device_list() {
+        if dev.vendor_id() == ASUS_VENDOR_ID && dev.product_id() == LCD_PRODUCT_ID {
+            if dev.interface_number() == 1 || dev.interface_number() == -1 {
+                target_device_info = Some(dev);
+                break;
+            }
+        }
+    }
+
+    Ok(if let Some(info) = target_device_info {
+        info.open_device(&hid_api)?
+    } else {
+        hid_api.open(ASUS_VENDOR_ID, LCD_PRODUCT_ID)?
+    })
+}
+
+fn read_report(hid: &hidapi::HidDevice, timeout: Duration) -> Result<Option<Report>, LcdError> {
+    let mut report = [0; PACKET_LEN];
+    // Rounded up: 0 would only look, and a loop around it would never sleep.
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    let length = hid.read_timeout(&mut report, ms)?;
+    Ok((length > 0).then_some(report))
+}
+
+/// Only the HID control channel, which works while another program streams
+pub struct HidChannel(hidapi::HidDevice);
+
+impl HidChannel {
+    pub fn open() -> Result<Self, LcdError> {
+        Ok(Self(open_hid()?))
+    }
+}
+
+impl ReportLink for HidChannel {
+    fn write_report(&mut self, report: &Report) -> Result<(), LcdError> {
+        self.0.write(report)?;
+        Ok(())
+    }
+
+    fn read_report(&mut self, timeout: Duration) -> Result<Option<Report>, LcdError> {
+        read_report(&self.0, timeout)
+    }
+}
+
+impl ReportLink for LcdDevice {
+    fn write_report(&mut self, report: &Report) -> Result<(), LcdError> {
+        self.hid.write(report)?;
+        Ok(())
+    }
+
+    fn read_report(&mut self, timeout: Duration) -> Result<Option<Report>, LcdError> {
+        read_report(&self.hid, timeout)
+    }
+}
+
+impl PanelLink for LcdDevice {
+    fn write_bulk(&mut self, data: &[u8], timeout: Duration) -> Result<usize, LcdError> {
+        match self.usb_handle.write_bulk(BULK_EP_OUT, data, timeout) {
+            Err(rusb::Error::Timeout) => Ok(0),
+            result => Ok(result?),
+        }
+    }
+
+    fn read_bulk(&mut self, data: &mut [u8], timeout: Duration) -> Result<usize, LcdError> {
+        match self.usb_handle.read_bulk(BULK_EP_IN, data, timeout) {
+            Err(rusb::Error::Timeout) => Ok(0),
+            result => Ok(result?),
+        }
+    }
+}
+
 impl LcdDevice {
     /// Discovers and opens both the HID control channel and Bulk USB channel.
     pub fn open() -> Result<Self, LcdError> {
-        let hid_api = hidapi::HidApi::new()?;
-        
-        let mut target_device_info = None;
-        for dev in hid_api.device_list() {
-            if dev.vendor_id() == ASUS_VENDOR_ID && dev.product_id() == LCD_PRODUCT_ID {
-                if dev.interface_number() == 1 || dev.interface_number() == -1 {
-                    target_device_info = Some(dev);
-                    break;
-                }
-            }
-        }
-
-        let hid_device = if let Some(info) = target_device_info {
-            info.open_device(&hid_api)?
-        } else {
-            hid_api.open(ASUS_VENDOR_ID, LCD_PRODUCT_ID)?
-        };
+        let hid_device = open_hid()?;
 
         let mut usb_handle = None;
         for dev in rusb::devices()?.iter() {

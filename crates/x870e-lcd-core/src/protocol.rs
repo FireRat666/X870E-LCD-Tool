@@ -14,6 +14,8 @@ pub const PANEL_HEIGHT: u32 = 1280;
 pub const CUSTOM_SLOT_COUNT: u8 = 32;
 
 pub const BULK_EP_OUT: u8 = 0x02;
+/// Only the custom firmware sends data here.
+pub const BULK_EP_IN: u8 = 0x82;
 pub const BULK_CHUNK_SIZE: usize = 4096;
 
 /// Hardware Monitor Layout Type

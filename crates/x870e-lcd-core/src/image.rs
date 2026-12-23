@@ -68,6 +68,21 @@ pub fn encode_to_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>, ImageError
     Ok(buffer)
 }
 
+/// Encodes a BGRA frame as the baseline 4:2:0 JPEG the panel's decoder takes, into `jpeg`.
+pub fn encode_bgra_frame(
+    bgra: &[u8],
+    (width, height): (u16, u16),
+    quality: u8,
+    jpeg: &mut Vec<u8>,
+) -> Result<(), ImageError> {
+    jpeg.clear();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut *jpeg, quality.clamp(1, 100));
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    encoder.encode(bgra, width, height, jpeg_encoder::ColorType::Bgra)?;
+    patch_jfif_component_ids(jpeg);
+    Ok(())
+}
+
 /// Patches JPEG byte stream to ensure standard JFIF component IDs (1=Y, 2=Cb, 3=Cr)
 /// in SOF0 and SOS markers, as strictly required by the STM32H7 hardware JPEG decoder.
 pub fn patch_jfif_component_ids(jpeg: &mut [u8]) {
@@ -213,6 +228,59 @@ mod tests {
         assert_eq!(jpeg[sos_idx + 5], 1, "Scan component 0 selector should be 1");
         assert_eq!(jpeg[sos_idx + 7], 2, "Scan component 1 selector should be 2");
         assert_eq!(jpeg[sos_idx + 9], 3, "Scan component 2 selector should be 3");
+    }
+
+    /// The checks the custom firmware makes before it decodes a frame
+    #[test]
+    fn stream_frames_have_the_form_the_panel_takes() {
+        let bgra: Vec<u8> = (0..720 * 1280u32).flat_map(|i| [(i % 720 / 3) as u8, (i / 9000) as u8, 200, 0]).collect();
+        let mut jpeg = vec![1, 2, 3];
+        encode_bgra_frame(&bgra, (720, 1280), 80, &mut jpeg).unwrap();
+        assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+        assert_eq!(jpeg[jpeg.len() - 2..], [0xFF, 0xD9]);
+
+        let (mut at, mut quant, mut huffman, mut frame) = (2, 0, 0, false);
+        loop {
+            assert_eq!(jpeg[at], 0xFF);
+            let (marker, size) = (jpeg[at + 1], u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]) as usize);
+            let body = &jpeg[at + 4..at + 2 + size];
+            match marker {
+                0xDB => body.chunks(65).for_each(|t| {
+                    assert_eq!((t.len(), t[0] >> 4), (65, 0));
+                    quant |= 1 << t[0];
+                }),
+                0xC4 => {
+                    let mut rest = body;
+                    while !rest.is_empty() {
+                        assert_eq!(rest[0] & 0xEE, 0);
+                        huffman |= 1 << (rest[0] >> 4 | (rest[0] & 1) << 1);
+                        rest = &rest[17 + rest[1..17].iter().map(|n| *n as usize).sum::<usize>()..];
+                    }
+                }
+                0xC0 => {
+                    assert_eq!(body[..6], [8, 5, 0, 2, 0xD0, 3], "8 bits, 1280 x 720, 3 components");
+                    assert_eq!([body[6], body[9], body[12]], [1, 2, 3]);
+                    assert_eq!([body[7], body[10], body[13]], [0x22, 0x11, 0x11]);
+                    frame = true;
+                }
+                0xDA => {
+                    assert_eq!((body.len(), body[0]), (10, 3), "one interleaved scan");
+                    assert_eq!([body[1], body[3], body[5]], [1, 2, 3]);
+                    assert_eq!(body[7..], [0, 63, 0]);
+                    break;
+                }
+                0xE0..=0xEF | 0xFE | 0xDD => {}
+                other => panic!("marker {other:02x}"),
+            }
+            at += 2 + size;
+        }
+        assert!(frame && quant == 0b11 && huffman == 0b1111);
+
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let pixel = decoded.get_pixel(360, 640).0;
+        for (got, expected) in pixel.iter().zip([200u8, ((640 * 720 + 360) / 9000) as u8, 120]) {
+            assert!(got.abs_diff(expected) < 8, "{pixel:?}");
+        }
     }
 
     #[test]
