@@ -127,6 +127,33 @@ impl BitmapFont {
         self.layout(text, |_, _| {})
     }
 
+    /// The font at another size: `num / den` of its own.
+    pub fn scaled(&self, num: u32, den: u32) -> Self {
+        let (num, den) = (num.clamp(1, 1024), den.clamp(1, 1024));
+        let side = |v: u32| (v * num).div_ceil(den);
+        let offset = |v: i32| (v * num as i32 + den as i32 / 2).div_euclid(den as i32);
+        let glyph = |g: &Glyph| {
+            let (width, height) = (side(g.width), side(g.height));
+            let source = GrayImage::from_raw(g.width, g.height, g.coverage.clone());
+            let coverage = match source {
+                Some(source) if g.width > 0 && g.height > 0 => {
+                    let filter = image::imageops::FilterType::Triangle;
+                    image::imageops::resize(&source, width, height, filter).into_raw()
+                }
+                _ => Vec::new(),
+            };
+            let (top, left, advance) = (offset(g.top), offset(g.left), offset(g.advance));
+            Glyph { width, height, top, left, advance, coverage }
+        };
+        Self {
+            height: side(self.height),
+            baseline: offset(self.baseline as i32) as u32,
+            fallback: self.fallback,
+            glyphs: self.glyphs.iter().map(|(&code, g)| (code, glyph(g))).collect(),
+            kerning: self.kerning.iter().map(|(&pair, &d)| (pair, offset(d))).collect(),
+        }
+    }
+
     /// Packs the glyphs into an atlas. `atlas` is the path the file form names.
     pub fn to_file(&self, atlas: &str) -> (FontFile, GrayImage) {
         const GAP: u32 = 1;

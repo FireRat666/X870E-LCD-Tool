@@ -167,13 +167,10 @@ fn copy_image_to_bgra_buffer(img: &DynamicImage, buffer: &mut [u8], offset_x: us
             if dst_x >= WIDTH {
                 break;
             }
-            let Rgba([r, g, b, a]) = rgba_img.get_pixel(x as u32, y as u32);
+            let Rgba(pixel) = rgba_img.get_pixel(x as u32, y as u32);
             let dst_idx = (dst_y * WIDTH + dst_x) * 4;
             if dst_idx + 3 < buffer.len() {
-                buffer[dst_idx] = *b;
-                buffer[dst_idx + 1] = *g;
-                buffer[dst_idx + 2] = *r;
-                buffer[dst_idx + 3] = *a;
+                buffer[dst_idx..dst_idx + 4].copy_from_slice(&crate::renderer::over_black(*pixel));
             }
         }
     }

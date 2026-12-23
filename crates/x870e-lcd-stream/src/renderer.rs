@@ -1,7 +1,48 @@
 //! 720x1280 BGRA8888 software canvas renderer for dashboard, patterns, and media frames.
 
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
-use crate::font::{draw_text_bgra, FONT_WIDTH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use x870e_lcd_assets::roles::{DASHBOARD_BACKGROUND, LABEL_LARGE};
+use x870e_lcd_assets::Skin;
+
+use crate::font::{draw_text_bgra, set_pack_font, text_width};
+
+/// Assets of the selected pack, and when they were selected.
+static SKIN: Mutex<Option<(Arc<Skin>, Instant)>> = Mutex::new(None);
+
+/// Selects the pack of the dashboard, `None` for the built-in look.
+pub fn set_skin(skin: Option<Skin>) {
+    let own_font = skin.as_ref().filter(|s| s.is_from_pack(LABEL_LARGE.name));
+    set_pack_font(own_font.and_then(|s| s.font(&LABEL_LARGE)).cloned());
+    let skin = skin.map(|skin| (Arc::new(skin), Instant::now()));
+    *SKIN.lock().unwrap_or_else(PoisonError::into_inner) = skin;
+}
+
+/// Draws the pack's background. Returns false if there is none.
+fn draw_background(buffer: &mut [u8]) -> bool {
+    let skin = SKIN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let Some((skin, since)) = skin else { return false };
+    let frame = skin
+        .animation(DASHBOARD_BACKGROUND)
+        .and_then(|a| a.frame(a.index_at(since.elapsed())).ok())
+        .map(DynamicImage::ImageRgb8)
+        .or_else(|| skin.image(DASHBOARD_BACKGROUND).cloned().map(DynamicImage::ImageRgba8));
+    match frame {
+        Some(frame) => {
+            image_to_bgra(&frame, buffer, true);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The panel shows black behind transparent pixels.
+pub fn over_black([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let part = |c: u8| (u32::from(c) * u32::from(a) / 255) as u8;
+    [part(b), part(g), part(r), 0xff]
+}
 
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1280;
@@ -265,10 +306,7 @@ pub fn draw_text_right_aligned_bgra(
     color: [u8; 4],
     scale: usize,
 ) {
-    // Each character advances by (FONT_WIDTH + 1) * scale
-    let char_step = (FONT_WIDTH + 1) * scale;
-    let text_w = text.chars().count() * char_step;
-    let start_x = right_x.saturating_sub(text_w);
+    let start_x = right_x.saturating_sub(text_width(text, scale));
     draw_text_bgra(buffer, stride_width, stride_height, start_x, y, text, color, scale);
 }
 
@@ -340,7 +378,9 @@ pub fn render_dashboard(data: &DashboardData, buffer: &mut [u8]) {
     let gray = [0x99, 0x99, 0x99, 0xff];
 
     // Background fill
-    fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, bg);
+    if !draw_background(buffer) {
+        fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, bg);
+    }
 
     let card_x = 36;
     let card_w = WIDTH - 72; // 648px wide
@@ -629,10 +669,7 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
             let dst_y = offset_y + y;
             if dst_x < WIDTH && dst_y < HEIGHT {
                 let off = (dst_y * WIDTH + dst_x) * 4;
-                buffer[off] = px[2];     // B
-                buffer[off + 1] = px[1]; // G
-                buffer[off + 2] = px[0]; // R
-                buffer[off + 3] = px[3]; // A
+                buffer[off..off + 4].copy_from_slice(&over_black(px.0));
             }
         }
     }
@@ -641,6 +678,51 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One test for all of it, because the selected pack is shared by all threads.
+    #[test]
+    fn dashboard_uses_the_assets_of_the_pack() {
+        let mut plain = vec![0u8; BUFFER_SIZE];
+        let mut data = DashboardData::default();
+        data.slot1 = DashboardSection::None;
+        set_skin(None);
+        render_dashboard(&data, &mut plain);
+
+        let dir = std::env::temp_dir().join(format!("x870e-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(72, 128, image::Rgb([1, 2, 3])).save(dir.join("bg.png")).unwrap();
+        let manifest = r#"{"format": "x870e-lcd-assets", "version": 1, "name": "t",
+            "images": {"dashboard": "bg.png"}}"#;
+        std::fs::write(dir.join("pack.json"), manifest).unwrap();
+        let pack = x870e_lcd_assets::AssetPack::open(&dir).unwrap();
+        set_skin(Some(Skin::from_pack(&pack)));
+        let mut skinned = vec![0u8; BUFFER_SIZE];
+        render_dashboard(&data, &mut skinned);
+        // beside the cards
+        let at = (640 * WIDTH + 5) * 4;
+        assert_eq!(skinned[at..at + 4], [3, 2, 1, 255]);
+
+        // the text of a pack font is as high as the built-in one
+        let role = Skin::built_in();
+        set_pack_font(role.font(&LABEL_LARGE).cloned());
+        let mut text = vec![0u8; WIDTH * 60 * 4];
+        draw_text_bgra(&mut text, WIDTH, 60, 10, 10, "E\u{b0}", [255; 4], 4);
+        let rows: Vec<usize> = (0..60).filter(|y| text[y * WIDTH * 4..(y + 1) * WIDTH * 4].contains(&255)).collect();
+        assert!(rows[0].abs_diff(10) <= 2 && rows[rows.len() - 1].abs_diff(37) <= 1, "{rows:?}");
+        assert!((20..72).contains(&text_width("E\u{b0}", 4)));
+
+        set_skin(None);
+        let mut again = vec![0u8; BUFFER_SIZE];
+        render_dashboard(&data, &mut again);
+        assert!(plain == again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_pixels_are_black() {
+        assert_eq!(over_black([200, 100, 50, 0]), [0, 0, 0, 255]);
+        assert_eq!(over_black([200, 100, 50, 255]), [50, 100, 200, 255]);
+    }
 
     #[test]
     fn test_theme_color_presets() {

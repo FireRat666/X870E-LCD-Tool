@@ -42,6 +42,11 @@ enum Commands {
         #[arg(long, default_value = "rog")]
         theme: String,
 
+        /// Asset pack for the font and the background: a name, or "none". Without this
+        /// option the pack selected in x870e-lcd-gui is used
+        #[arg(long)]
+        pack: Option<String>,
+
         /// Hardware settling delay between frames in milliseconds (default: 250ms = ~2.0 FPS)
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
@@ -101,7 +106,10 @@ fn main() -> Result<()> {
 
     match cli.command {
         None | Some(Commands::Gui) => launch_gui(),
-        Some(Commands::Dashboard { title, theme, pacing_ms }) => run_cli_dashboard(title, &theme, pacing_ms),
+        Some(Commands::Dashboard { title, theme, pack, pacing_ms }) => {
+            load_pack(pack.as_deref())?;
+            run_cli_dashboard(title, &theme, pacing_ms)
+        },
         Some(Commands::Video { path, pacing_ms, scale, rotation }) => run_cli_video(&path, pacing_ms, &scale, rotation),
         Some(Commands::Pattern { pattern, pacing_ms }) => run_cli_pattern(&pattern, pacing_ms),
         Some(Commands::Image { path, fill }) => run_cli_image(&path, fill),
@@ -109,8 +117,33 @@ fn main() -> Result<()> {
     }
 }
 
+/// Loads an asset pack for the dashboard and returns its name. `None`: the pack the user
+/// selected in x870e-lcd-gui, if any.
+fn load_pack(name: Option<&str>) -> Result<Option<String>> {
+    use x870e_lcd_assets::{pack, packs_dir, AssetPack, Skin};
+    let dir = packs_dir();
+    let id = match name {
+        Some("none") => None,
+        Some(name) => Some(name.to_string()),
+        None => pack::selected_pack(&dir),
+    };
+    let Some(id) = id else { return Ok(None) };
+    pack::check_pack_id(&id)?;
+    let pack = AssetPack::open(&dir.join(&id)).with_context(|| format!("Asset pack \"{id}\""))?;
+    let skin = Skin::from_pack(&pack);
+    skin.problems.iter().for_each(|p| tracing::warn!("Asset pack \"{id}\": {p}"));
+    println!("Using the asset pack \"{id}\".");
+    renderer::set_skin(Some(skin));
+    Ok(Some(id))
+}
+
 /// Launches the interactive desktop GUI for the LCD live streamer.
 fn launch_gui() -> Result<()> {
+    // A pack that cannot be used must not keep the window from opening.
+    let pack = load_pack(None).unwrap_or_else(|e| {
+        tracing::warn!("{e:#}");
+        None
+    });
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("ROG X870E LCD Live Streamer")
@@ -122,7 +155,7 @@ fn launch_gui() -> Result<()> {
     eframe::run_native(
         "ROG X870E LCD Live Streamer",
         options,
-        Box::new(|cc| Ok(Box::new(StreamGuiApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(StreamGuiApp::new(cc, pack)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {}", e))
 }

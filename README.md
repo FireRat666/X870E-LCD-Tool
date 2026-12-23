@@ -14,21 +14,22 @@ A native, high-performance Linux driver, CLI daemon, and desktop GUI written in 
   - `Single`: 1 large sensor dial.
   - `Dual`: 2 sensor gauges.
   - `Triple`: 3 sensor gauges.
-  - `Multi`: 5 sensor gauges (requires Theme Style 3).
-  - **Visual Themes**: Switch between theme styles (**Styles 1, 2, 3, and 4**).
+  - `Multi`: 5 sensor gauges (uses theme 3).
+  - **Themes**: The background videos of the panel (**themes 0 to 3**; theme 4 shows the BIOS Flashback video).
   - **Custom Sensor Assignments**: Choose what appears in each slot (CPU Package Temp, CPU Core Frequency, CPU Utilization %, GPU Temp, GPU Utilization %, RAM Usage, RAM Usage %, CPU Model Name).
 - **Power & Safety Controls**:
-  - **Standby Wallpaper ("When system is in sleep, hibernate or soft off states")**: Hardware-level setting (`0x5c` byte 16) that keeps the default wallpaper illuminated on 5V standby power when the PC enters sleep, hibernate, or soft-off.
+  - **Standby Wallpaper ("When system is in sleep, hibernate or soft off states")**: Hardware-level setting (`0x5c` byte 16) that plays built-in animation 0 on 5V standby power when the PC enters sleep, hibernate, or soft-off.
   - **Temperature Warning Alerts**: Configurable temperature warning thresholds (75°C, 80°C, 85°C, 90°C, 95°C, 100°C) triggering visual alerts when components overheat.
 - **Multi-Slot Image Storage & Display**:
   - **Built-in Default Wallpapers (ROM Presets 0..=5)**: Instantly switch between all 6 factory built-in wallpapers (Presets 0, 1, 2, 3, 4, and 5).
-  - **Custom Flash Storage Slots (Slots 0..=N)**: Upload and store multiple custom images into the motherboard's 64MB SPI flash.
+  - **Custom Flash Storage Slots (Slots 0..=31)**: Upload and store multiple custom images into the motherboard's 64MB SPI flash.
   - **Rock-Solid Hardware Safety**: Automatically scales, crops, and encodes to the panel's native **720 × 1280** resolution using standard JFIF YUV 4:2:0 JPEG with component IDs (1, 2, 3), preventing STM32H7 hardware decoder faults and black screens.
   - **Lockstep Hardware ACKs**: Every 4096-byte chunk waits for controller SPI flash write acknowledgment (`ee 14`) and finalize confirmation (`ee 13 00 ff`).
   - **Erase Slot**: Clear custom images from specific flash slots and restore factory defaults.
 - **Built-in ROG Animations**: Switch between built-in ROG animation presets (`Preset 0` and `Preset 1`).
 - **Backlight Brightness**: Smooth brightness adjustment from 0% to 100% with quick preset buttons.
-- **Desktop GUI (`x870e-lcd-gui`)**: Sleek ROG-themed desktop interface built with `egui` featuring real-time 720x1280 screen previews, live sensor slot mapping, asynchronous non-blocking image flashing worker, and dedicated power/safety controls.
+- **Desktop GUI (`x870e-lcd-gui`)**: Sleek ROG-themed desktop interface built with `egui` with a preview drawn by the rules of the panel's own firmware, live sensor slot mapping, asynchronous non-blocking image flashing worker, and dedicated power/safety controls.
+- **Asset Packs**: Extract the fonts and icons from your own firmware file for an exact preview, or make a pack with your own fonts, images and animations. See [docs/asset-packs.md](docs/asset-packs.md).
 - **Headless CLI (`x870e-lcd`)**: Lightweight binary for scripting, keybinds, and running background systemd telemetry services.
 - **Live Screen Streamer (`x870e-lcd-stream`)**: Stream live 720×1280 video, real-time custom telemetry dashboards, test patterns, or raw video piped from `ffmpeg` directly to the panel with both CLI and GUI interfaces.
 - **Firmware Patcher (`x870e-lcd-patcher`)**: Applies the verified tear-free live video streaming patch to stock ASUS FW 0109 with automatic Sum32 checksum calculation.
@@ -127,24 +128,22 @@ Launch the graphical interface:
 ./target/release/x870e-lcd-gui
 ```
 
-### Features & Tabs:
-- **Display & Modes**:
-  - Turn Screen ON / OFF.
-  - Adjust backlight brightness (0 - 100%) or use quick buttons (25%, 50%, 75%, 100%).
-  - Switch between Built-in Animations (`Preset 0` and `Preset 1`).
-  - Switch between Image Slots (`Slot 0` Factory Default, `Slot 1` Custom, `Slot 2`, `Slot 3`).
-- **Hardware Telemetry**:
-  - Layout selector: Single Gauge (1 Metric), Dual Info (2 Metrics), Triple Info (3 Metrics), or Multi Info (5 Metrics).
-  - Theme selector: Choose between Theme Styles 1 through 6 (Multi Info automatically uses Style 3).
-  - Slot Metric Assigners: Configure which sensor appears in each slot with live preview values.
-  - **Start Live Streaming**: Stream live stats directly to the LCD screen.
-- **Custom Image (Flash)**:
-  - Click **📂 Browse Image File...** to pick any PNG, JPG, WebP, BMP, or GIF image.
-  - Choose scaling: `Cover` (center-crop), `Fit` (letterbox with black bars), or `Stretch`.
-  - Adjust JPEG encoding quality (default: 92).
-  - Select target destination slot (`Slot 0..=4`).
-  - Click **⚡ Flash Image to Motherboard LCD** to upload asynchronously.
-  - Click **🗑 Erase Slot** to wipe a specific custom slot and restore the factory wallpaper.
+The left side shows what the panel shows, or would show, with the current sensor values and
+brightness. The line below it says whether it is on the panel or only a preview, and what
+differs from the real screen. The panel stores its background videos, animations and
+wallpapers itself, so the preview can only show them if you have them in an asset pack.
+
+- **Display**: turn the screen on or off, set the brightness, choose what the panel shows,
+  keep it on while the PC sleeps, and set the temperature warning.
+- **Hardware Monitor**: number of sensors (1, 2, 3 or 5), theme, the sensor in each place, and
+  the live updates.
+- **Images**: factory wallpapers and your own images. Add an image with **+ Add image** or by
+  dropping a file on the window, choose the part to show, and upload it. The panel has 32
+  slots (0 to 31). **Slot tools** upload to or erase a given slot.
+- **Assets**: extract an asset pack from your firmware file, select a pack and see what it
+  provides.
+
+`x870e-lcd-gui --demo` runs without the panel, with made-up sensor values.
 
 ---
 
@@ -202,7 +201,7 @@ The CLI binary is located at `target/release/x870e-lcd`.
 ./target/release/x870e-lcd mode animation --index 0
 ./target/release/x870e-lcd mode animation --index 1
 
-# Hardware Monitor Layouts & Themes (Theme 1, 2, 3, or 4!)
+# Hardware monitor layouts and themes (0 to 3; 4 shows the BIOS Flashback video)
 ./target/release/x870e-lcd mode monitor --layout single --theme 1
 ./target/release/x870e-lcd mode monitor --layout dual --theme 2
 ./target/release/x870e-lcd mode monitor --layout triple --theme 4
@@ -212,13 +211,21 @@ The CLI binary is located at `target/release/x870e-lcd`.
 ./target/release/x870e-lcd mode off
 ```
 
-### 7. Adjust Backlight Brightness
+### 7. Asset Packs
+```bash
+# Extract the fonts and icons from your own firmware file
+./target/release/x870e-lcd assets extract ALDR4-S7R7-0109.bin
+./target/release/x870e-lcd assets list
+```
+These commands do not use the panel. See [docs/asset-packs.md](docs/asset-packs.md).
+
+### 8. Adjust Backlight Brightness
 ```bash
 ./target/release/x870e-lcd brightness 100
 ./target/release/x870e-lcd brightness 50 --standby-wallpaper true
 ```
 
-### 8. Run Telemetry Daemon with Temperature Warning Alerts
+### 9. Run Telemetry Daemon with Temperature Warning Alerts
 ```bash
 # Stream Triple Info with visual alert if CPU/GPU reaches or exceeds 80°C
 ./target/release/x870e-lcd monitor --layout triple --theme 2 --temp-warning 80 --interval 0.8
@@ -301,6 +308,12 @@ Pipe any video or animated GIF straight from `ffmpeg` into `x870e-lcd-stream pip
 ```bash
 ffmpeg -re -i my_video.mp4 -vf "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280" -f rawvideo -pix_fmt bgra - | ./target/release/x870e-lcd-stream pipe
 ```
+
+---
+
+### 5. Own Font and Background
+The dashboard uses the asset pack selected in the GUI, or the one given with `--pack`
+(`--pack none` for the built-in look). See [docs/asset-packs.md](docs/asset-packs.md).
 
 ---
 

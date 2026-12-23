@@ -43,6 +43,8 @@ struct SharedStreamConfig {
 pub struct StreamGuiApp {
     mode: StreamMode,
     dashboard_data: DashboardData,
+    /// Asset pack of the dashboard
+    pack: Option<String>,
     selected_pattern: String,
 
     // Media streaming state
@@ -77,7 +79,7 @@ pub struct StreamGuiApp {
 
 impl StreamGuiApp {
     /// Creates and initializes the GUI application state with default dashboard telemetry.
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(_cc: &eframe::CreationContext<'_>, pack: Option<String>) -> Self {
         let mut hw_mon = HardwareMonitor::new();
         let snap = hw_mon.refresh();
 
@@ -115,6 +117,7 @@ impl StreamGuiApp {
         Self {
             mode: StreamMode::Dashboard,
             dashboard_data: data,
+            pack,
             selected_pattern: "vertical-split".to_string(),
             media_path: None,
             media_kind: MediaKind::None,
@@ -558,6 +561,9 @@ impl eframe::App for StreamGuiApp {
                             ui.label("Title:");
                             ui.text_edit_singleline(&mut self.dashboard_data.title);
                         });
+                        let assets = self.pack.as_deref().unwrap_or("built in");
+                        ui.label(RichText::new(format!("Font and background: {assets}")).small())
+                            .on_hover_text("Select an asset pack in the Assets tab of x870e-lcd-gui, then start this program again");
 
                         ui.horizontal(|ui| {
                             ui.label("Theme Preset:");

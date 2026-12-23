@@ -116,6 +116,10 @@ fn bitmap_fonts_survive_the_round_trip() {
     assert_eq!(BitmapFont::from_file(&file, &atlas).unwrap(), font);
     assert_eq!(font.text_width(&[65, 66, 0x4E00]), 9 - 3 + 9 + 9);
 
+    let half = font.scaled(1, 2);
+    assert_eq!((half.height, half.baseline, half.glyphs[&70].width), (10, 8, 85));
+    assert_eq!(half.glyphs[&70].coverage.len(), 85 * half.glyphs[&70].height as usize);
+
     file.glyphs[3].x = u32::MAX;
     assert!(BitmapFont::from_file(&file, &atlas).is_err());
     file.glyphs[3].x = 0;

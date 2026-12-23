@@ -1,5 +1,51 @@
 //! Embedded 8x8 bitmap font for crisp, dependency-free text rendering on 720x1280 frames.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use x870e_lcd_assets::BitmapFont;
+
+/// Font of the selected asset pack. Without one the built-in 8x8 font is used.
+static PACK_FONT: Mutex<Option<PackFont>> = Mutex::new(None);
+
+struct PackFont {
+    font: BitmapFont,
+    cap_height: u32,
+    /// The font at the sizes that were used, by scale.
+    sizes: HashMap<usize, BitmapFont>,
+}
+
+fn pack_font() -> MutexGuard<'static, Option<PackFont>> {
+    PACK_FONT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Selects the font of the dashboard, `None` for the built-in one.
+pub fn set_pack_font(font: Option<BitmapFont>) {
+    *pack_font() = font.and_then(|font| {
+        let cap_height = font.glyphs.get(&u32::from('E'))?.height.max(1);
+        Some(PackFont { font, cap_height, sizes: HashMap::new() })
+    });
+}
+
+impl PackFont {
+    /// The font with capitals as high as those of the built-in font, 7 pixels.
+    fn at_scale(&mut self, scale: usize) -> &BitmapFont {
+        let (font, cap_height) = (&self.font, self.cap_height);
+        self.sizes.entry(scale).or_insert_with(|| font.scaled(7 * scale as u32, cap_height))
+    }
+}
+
+/// Width of a text in pixels.
+pub fn text_width(text: &str, scale: usize) -> usize {
+    match pack_font().as_mut() {
+        Some(font) => {
+            let codes: Vec<u32> = text.chars().map(u32::from).collect();
+            font.at_scale(scale).text_width(&codes).max(0) as usize
+        }
+        None => text.chars().count() * (FONT_WIDTH + 1) * scale,
+    }
+}
+
 pub const FONT_WIDTH: usize = 8;
 #[allow(dead_code)]
 pub const FONT_HEIGHT: usize = 8;
@@ -26,6 +72,30 @@ pub fn draw_text_bgra(
     color: [u8; 4], // [B, G, R, A]
     scale: usize,
 ) {
+    if let Some(font) = pack_font().as_mut() {
+        let codes: Vec<u32> = text.chars().filter(|&c| c != '\n').map(u32::from).collect();
+        let baseline = (y + 7 * scale) as i32;
+        font.at_scale(scale).layout(&codes, |pen, glyph| {
+            let (left, top) = (x as i32 + pen + glyph.left, baseline - glyph.top);
+            for (i, &alpha) in glyph.coverage.iter().enumerate() {
+                let i = i as u32;
+                let (px, py) = (left + (i % glyph.width) as i32, top + (i / glyph.width) as i32);
+                let inside = px >= 0 && py >= 0 && (px as usize) < stride_width && (py as usize) < stride_height;
+                if !inside || alpha == 0 {
+                    continue;
+                }
+                let offset = (py as usize * stride_width + px as usize) * 4;
+                if let Some(pixel) = buffer.get_mut(offset..offset + 4) {
+                    for (under, over) in pixel.iter_mut().zip(color).take(3) {
+                        let sum = u32::from(over) * u32::from(alpha) + u32::from(*under) * u32::from(255 - alpha);
+                        *under = (sum / 255) as u8;
+                    }
+                    pixel[3] = 0xff;
+                }
+            }
+        });
+        return;
+    }
     let mut cursor_x = x;
     for c in text.chars() {
         if c == '\n' {
