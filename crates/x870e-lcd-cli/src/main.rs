@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -9,8 +10,9 @@ use tracing_subscriber::EnvFilter;
 use image::DynamicImage;
 
 use x870e_lcd_assets::{extract::extract, list_packs, packs_dir, AssetPack, Skin};
+use x870e_lcd_core::flash_backup::{backup_preload, Progress};
 use x870e_lcd_core::{
-    encode_to_jpeg, process_image, DisplayMode, FitMode, HardwareMonitor, HwLayout, LcdDevice,
+    config_dir, encode_to_jpeg, process_image, DisplayMode, FitMode, HardwareMonitor, HwLayout, LcdDevice,
     SensorMetric, SlotCatalog, SlotEntry, CUSTOM_SLOT_COUNT,
 };
 
@@ -88,6 +90,14 @@ enum Commands {
         /// Custom storage slot on panel (0..=31). If omitted, automatically selects next free slot.
         #[arg(short, long, value_parser = parse_slot)]
         slot: Option<u8>,
+    },
+
+    /// Copy the panel's preload image (56 MB: animations, wallpapers, theme backgrounds) to a
+    /// file. Only reads. Needs the custom firmware built with FLASH_READ=1
+    BackupFlash {
+        /// The new file. Default: backup/preload.bin in the configuration directory
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 
     /// Extract, list and check asset packs (images, fonts, animations). Does not use the panel
@@ -302,6 +312,11 @@ fn main() -> Result<()> {
             println!("✓ Image successfully uploaded and active in slot {}!", target_slot);
         }
 
+        Commands::BackupFlash { output } => {
+            let output = output.unwrap_or_else(|| config_dir().join("backup").join("preload.bin"));
+            run_backup(&output)?;
+        }
+
         Commands::Assets { command } => run_assets(command)?,
 
         Commands::Monitor { interval, layout, mut theme, temp_warning } => {
@@ -393,6 +408,44 @@ fn parse_slot(text: &str) -> Result<u8, String> {
         .ok()
         .filter(|slot| (0..=last).contains(slot))
         .ok_or_else(|| format!("the panel has the custom image slots 0 to {last}"))
+}
+
+fn run_backup(output: &Path) -> Result<()> {
+    let mut device = LcdDevice::open().context("Failed to connect to LCD panel")?;
+    println!("Copying the preload image to {}", output.display());
+    let (start, mut first) = (Instant::now(), None);
+    let result = backup_preload(&mut device, output, &mut |progress| {
+        let (text, done, total) = match progress {
+            Progress::Resumed(done) => {
+                println!("Continuing an earlier copy at {:.1} MB", f64::from(done) / 1e6);
+                return;
+            }
+            Progress::Read { done, total } => ("Read", done, total),
+            Progress::Comparing { done, total } => ("Wrong checksum, reading again:", done, total),
+        };
+        // Every 16th block, about once per megabyte
+        if done % 0x10_0000 == 0 || done == total {
+            let first = *first.get_or_insert((done, start.elapsed()));
+            let seconds = (start.elapsed() - first.1).as_secs_f64();
+            let speed = if seconds > 0.0 { f64::from(done.saturating_sub(first.0)) / 1e6 / seconds } else { 0.0 };
+            print!(
+                "\r\x1b[K{text} {:.1} of {:.1} MB ({} %), {speed:.1} MB/s",
+                f64::from(done) / 1e6,
+                f64::from(total) / 1e6,
+                u64::from(done) * 100 / u64::from(total)
+            );
+            let _ = std::io::stdout().flush();
+        }
+    });
+    println!();
+    if result.is_err() && first.is_some() {
+        eprintln!("The backup is not complete. The same command continues where it stopped.");
+    }
+    result.context("No backup was made")?;
+    println!("✓ The checksum is right: {}", output.display());
+    println!("  Its animations and wallpapers: x870e-lcd assets extract <FIRMWARE> --preload {}", output.display());
+    println!("  The image belongs to ASUS: keep it to yourself.");
+    Ok(())
 }
 
 fn run_assets(command: AssetCommands) -> Result<()> {

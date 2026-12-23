@@ -219,6 +219,15 @@ The CLI binary is located at `target/release/x870e-lcd`.
 ```
 These commands do not use the panel. See [docs/asset-packs.md](docs/asset-packs.md).
 
+The animations, wallpapers and theme backgrounds are in a second image that is not part of ASUS's
+download. The custom firmware (built with `FLASH_READ=1`) can copy it from the panel. This only reads,
+continues after an error and checks the checksum:
+```bash
+./target/release/x870e-lcd backup-flash --output ~/lcd-backup/preload.bin
+./target/release/x870e-lcd assets extract ALDR4-S7R7-0109.bin --preload ~/lcd-backup/preload.bin
+```
+The copy belongs to ASUS: keep it to yourself. The command refuses to write into a git repository.
+
 ### 8. Adjust Backlight Brightness
 ```bash
 ./target/release/x870e-lcd brightness 100
@@ -278,6 +287,14 @@ Stream custom 720×1280 content directly to the onboard LCD panel, without teari
 - **Wait after each frame** (`--pacing-ms`, 200 or 250 ms by default). The firmware does not say when it has drawn a frame, and a frame that arrives too early overwrites the picture being drawn. Shorter waits give more frames per second but can tear; the tool then shows a warning.
 - **Unchanged pictures are not sent again**, except once every 30 seconds.
 - The CLI and the GUI show the real frame rate, the highest rate possible with the measured transfer time, and the dropped and unchanged frames.
+
+**With the custom firmware** (built with `STREAM=1`) the tool sends JPEG frames instead, at up to the
+panel's refresh rate of about 30 per second. It finds this out by itself; other firmware gets raw frames
+as described above. The panel reports each frame it shows, so there is no fixed wait and `--pacing-ms`
+has no effect. If the connection or the panel is too slow, the quality goes down first and then the
+frame rate, and the video stays in real time. `x870e-lcd-stream diag` shows the firmware's own counters,
+timings and clocks, also while another program streams. This has only been tested with a model of the
+firmware, not yet on a panel.
 
 ### 1. Interactive Desktop GUI
 Launch the graphical streaming console:

@@ -2,6 +2,7 @@
 
 pub mod protocol;
 pub mod device;
+pub mod flash_backup;
 pub mod hwmon;
 pub mod jpeg_stream;
 pub mod image;
