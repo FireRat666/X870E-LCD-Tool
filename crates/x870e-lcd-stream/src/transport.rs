@@ -3,20 +3,90 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use x870e_lcd_core::jpeg_stream::{query_support, PanelLink, Support};
 use x870e_lcd_core::{DisplayMode, LcdDevice};
 
-use crate::clock::Clock;
+use crate::clock::{Clock, SystemClock};
+use crate::jpeg_transport::{check_capabilities, encode_frame, JpegTransport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Sent,
+    /// The panel could not take it now. A newer frame should follow.
+    Skipped,
+}
 
 pub trait FrameTransport: Send {
     /// Sends one 720x1280 BGRA frame and returns when the panel has received it.
-    fn send(&mut self, frame: &[u8]) -> Result<()>;
+    fn send(&mut self, frame: &[u8]) -> Result<Delivery>;
 
     /// Waits until the panel can take another frame. `settle` is for a panel that does not
     /// report this; one that reports each frame it shows can wait for the report instead.
     fn wait_ready(&mut self, clock: &dyn Clock, settle: Duration) -> Result<()>;
 
+    /// Whether the panel is known not to show the last frame, so that it must be sent again
+    fn picture_lost(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Numbers for the user. `None` if there are only those of the sender.
+    fn status(&self) -> Option<String> {
+        None
+    }
+
     /// Called once after the last frame.
     fn finish(&mut self);
+}
+
+/// How the frames are sent
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Jpeg,
+    /// With the reason
+    Raw(String),
+}
+
+impl Mode {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Jpeg => "Custom firmware found: sending JPEG frames at the panel's own pace.".into(),
+            Self::Raw(why) => format!("Sending raw frames: {why}."),
+        }
+    }
+}
+
+/// Asks the firmware what it can do.
+pub fn choose_mode(link: &mut dyn PanelLink) -> Result<(Mode, Option<x870e_lcd_core::jpeg_stream::Capabilities>)> {
+    Ok(match query_support(link).context("Could not ask the panel for its abilities")? {
+        Support::No => (Mode::Raw("the panel's firmware has no JPEG stream (stock or patched firmware)".into()), None),
+        Support::NoAnswer => (Mode::Raw("the panel did not answer the question for a JPEG stream".into()), None),
+        Support::Yes(capabilities) => match check_capabilities(&capabilities) {
+            Ok(()) => (Mode::Jpeg, Some(capabilities)),
+            Err(why) => (Mode::Raw(format!("the panel has a custom firmware, but {why}")), None),
+        },
+    })
+}
+
+/// Opens the panel with the best way of sending its firmware offers.
+pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
+    let mut device = LcdDevice::open().context("Failed to open ASUS ROG X870E LCD panel over USB")?;
+    let (mode, capabilities) = choose_mode(&mut device)?;
+    let Some(capabilities) = capabilities else {
+        return Ok((Box::new(PanelTransport::new(device)?), mode));
+    };
+    // Any number, so that events of an earlier stream do not fit
+    let first_seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.subsec_micros() as u16);
+    let transport = JpegTransport::new(
+        device,
+        capabilities,
+        Box::new(LcdDevice::open),
+        Box::new(encode_frame),
+        Box::new(SystemClock::new()),
+        first_seq,
+    )?;
+    Ok((Box::new(transport), mode))
 }
 
 /// Raw frames, for the stock and the patched firmware. Neither says when it has drawn a
@@ -26,17 +96,17 @@ pub struct PanelTransport {
 }
 
 impl PanelTransport {
-    /// Opens the panel and switches it to its stream screen.
-    pub fn open() -> Result<Self> {
-        let device = LcdDevice::open().context("Failed to open ASUS ROG X870E LCD panel over USB")?;
+    /// Switches the panel to its stream screen.
+    fn new(device: LcdDevice) -> Result<Self> {
         device.enter_frame_stream().context("Failed to set LCD panel to Frame Stream mode")?;
         Ok(Self { device })
     }
 }
 
 impl FrameTransport for PanelTransport {
-    fn send(&mut self, frame: &[u8]) -> Result<()> {
-        Ok(self.device.send_stream_frame(frame)?)
+    fn send(&mut self, frame: &[u8]) -> Result<Delivery> {
+        self.device.send_stream_frame(frame)?;
+        Ok(Delivery::Sent)
     }
 
     fn wait_ready(&mut self, clock: &dyn Clock, settle: Duration) -> Result<()> {
@@ -72,7 +142,7 @@ pub mod mock {
     }
 
     impl FrameTransport for MockTransport {
-        fn send(&mut self, frame: &[u8]) -> Result<()> {
+        fn send(&mut self, frame: &[u8]) -> Result<Delivery> {
             let mut log = self.log.lock().unwrap();
             if self.fail_after == Some(log.sent.len()) {
                 bail!("unplugged");
@@ -80,7 +150,7 @@ pub mod mock {
             log.sent.push((self.clock.now(), frame.to_vec()));
             drop(log);
             self.clock.sleep(self.transfer);
-            Ok(())
+            Ok(Delivery::Sent)
         }
 
         fn wait_ready(&mut self, clock: &dyn Clock, settle: Duration) -> Result<()> {

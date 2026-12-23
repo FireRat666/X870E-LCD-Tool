@@ -3,7 +3,10 @@
 mod clock;
 mod font;
 mod gui;
+mod jpeg_transport;
 mod media;
+#[cfg(test)]
+mod panel_model;
 mod playback;
 mod renderer;
 mod streamer;
@@ -15,7 +18,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use x870e_lcd_core::{FRAME_RAW_SIZE, HardwareMonitor};
+use x870e_lcd_core::jpeg_stream::{self, query_support, Reason, ReportLink, Support};
+use x870e_lcd_core::{HardwareMonitor, HidChannel, FRAME_RAW_SIZE};
 
 use crate::gui::StreamGuiApp;
 use crate::clock::SystemClock;
@@ -99,6 +103,14 @@ enum Commands {
         fill: bool,
     },
 
+    /// Show the counters, timings and clocks of a panel with the custom firmware. Works while
+    /// another program streams
+    Diag {
+        /// Set counters and timings to zero after showing them
+        #[arg(long)]
+        reset: bool,
+    },
+
     /// Read raw 720x1280 BGRA8888 frames from standard input (e.g. piped from ffmpeg)
     Pipe {
         /// Wait after each frame in milliseconds. Below 200 the picture can tear
@@ -130,6 +142,7 @@ fn main() -> Result<()> {
         Some(Commands::Video { path, pacing_ms, scale, rotation }) => run_cli_video(&path, pacing_ms, &scale, rotation),
         Some(Commands::Pattern { pattern, pacing_ms }) => run_cli_pattern(&pattern, pacing_ms),
         Some(Commands::Image { path, fill }) => run_cli_image(&path, fill),
+        Some(Commands::Diag { reset }) => run_cli_diag(reset),
         Some(Commands::Pipe { pacing_ms, fps }) => run_cli_pipe(pacing_ms, fps),
     }
 }
@@ -241,7 +254,12 @@ fn warn_about_pacing(pacing_ms: u64) {
 /// Waits until the stream ends or Ctrl+C is pressed, and shows its numbers.
 fn wait_for_stream(mut handle: streamer::StreamerHandle) -> Result<()> {
     let stats = handle.stats().clone();
-    warn_about_pacing(stats.pacing_ms.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(mode) = stats.mode() {
+        println!("{}", mode.message());
+    }
+    if stats.needs_pacing() {
+        warn_about_pacing(stats.pacing_ms.load(std::sync::atomic::Ordering::Relaxed));
+    }
     let running = stats.running.clone();
     let _ = ctrlc::set_handler(move || {
         running.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -321,6 +339,41 @@ fn run_cli_image(path: &PathBuf, fill: bool) -> Result<()> {
     println!("Image rendered cleanly in FrameStream mode.");
 
     Ok(())
+}
+
+/// Shows the numbers the custom firmware keeps about its stream.
+fn run_cli_diag(reset: bool) -> Result<()> {
+    let mut link = HidChannel::open().context("Failed to open ASUS ROG X870E LCD panel")?;
+    print!("{}", diagnostics(&mut link, reset)?);
+    Ok(())
+}
+
+fn diagnostics(link: &mut dyn ReportLink, reset: bool) -> Result<String> {
+    let c = match query_support(link)? {
+        Support::Yes(capabilities) => capabilities,
+        Support::No => bail!("The panel's firmware has no diagnostics: they need the custom firmware built with STREAM=1"),
+        Support::NoAnswer => bail!("The panel does not answer"),
+    };
+    let mut text = format!(
+        "JPEG stream version {}: {}x{}, {} buffers of {} KB\nState: {}\n\n",
+        c.version,
+        c.width,
+        c.height,
+        c.buffers,
+        c.buffer_size / 1024,
+        if c.reason == Reason::NONE { "ready".to_string() } else { c.reason.to_string() },
+    );
+    let mut pages = [[0; 15]; jpeg_stream::DIAGNOSTIC_PAGES as usize];
+    for (number, page) in pages.iter_mut().enumerate() {
+        *page = jpeg_stream::query_diagnostics(link, number as u8)?;
+    }
+    text += &jpeg_stream::describe_diagnostics(&pages);
+    text.push('\n');
+    if reset {
+        link.write_report(&jpeg_stream::packet_reset_statistics())?;
+        text += "\nCounters and timings are zero again.\n";
+    }
+    Ok(text)
 }
 
 /// Streams raw 720x1280 BGRA frames read from standard input to the LCD panel.

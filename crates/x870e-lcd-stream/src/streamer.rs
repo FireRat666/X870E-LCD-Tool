@@ -13,7 +13,7 @@ use x870e_lcd_core::FRAME_RAW_SIZE;
 
 use crate::clock::{Clock, SystemClock};
 use crate::playback::{Playback, Taken};
-use crate::transport::{FrameTransport, PanelTransport};
+use crate::transport::{self, Delivery, FrameTransport, Mode};
 
 /// Shortest wait after a frame that is known not to tear with the patched firmware
 pub const SAFE_PACING_MS: u64 = 200;
@@ -46,6 +46,9 @@ pub struct StreamerStats {
     pub pacing_ms: Arc<AtomicU64>,
     /// Why the stream ended, if something failed
     error: Arc<Mutex<Option<String>>>,
+    /// Numbers of a panel that reports what it shows
+    panel: Arc<Mutex<Option<String>>>,
+    mode: Arc<Mutex<Option<Mode>>>,
 }
 
 impl StreamerStats {
@@ -59,6 +62,8 @@ impl StreamerStats {
             transfer: Arc::default(),
             pacing_ms: Arc::new(AtomicU64::new(pacing_ms)),
             error: Arc::default(),
+            panel: Arc::default(),
+            mode: Arc::default(),
         }
     }
 
@@ -79,6 +84,16 @@ impl StreamerStats {
         self.error.lock().ok()?.clone()
     }
 
+    /// How the frames are sent. `None` before a stream was started
+    pub fn mode(&self) -> Option<Mode> {
+        self.mode.lock().ok()?.clone()
+    }
+
+    /// Whether the wait after each frame matters
+    pub fn needs_pacing(&self) -> bool {
+        self.mode() != Some(Mode::Jpeg)
+    }
+
     fn settle(&self) -> Duration {
         Duration::from_millis(self.pacing_ms.load(Ordering::Relaxed))
     }
@@ -90,6 +105,15 @@ impl StreamerStats {
     }
 
     pub fn summary(&self) -> String {
+        if let Some(panel) = self.panel.lock().ok().and_then(|g| g.clone()) {
+            return format!(
+                "{panel} | {} sent, {} dropped, {} unchanged | transfer {} ms",
+                self.frames_sent.load(Ordering::Relaxed),
+                self.dropped.load(Ordering::Relaxed),
+                self.unchanged.load(Ordering::Relaxed),
+                self.transfer().as_millis(),
+            );
+        }
         let limit = self.max_fps().map_or(String::new(), |fps| format!(" of at most {fps:.1}"));
         format!(
             "{:.1} fps{limit} | {} sent, {} dropped, {} unchanged | transfer {} ms + wait {} ms",
@@ -167,7 +191,10 @@ pub fn stream(
             *fps = frame_rate(&recent, now);
         }
 
-        let refresh = last_sent.is_some_and(|t| now - t >= REFRESH);
+        let refresh = match last_sent {
+            Some(t) => now - t >= REFRESH || transport.picture_lost()?,
+            None => false,
+        };
         match taken {
             Taken::End => break,
             Taken::Nothing if refresh => {}
@@ -183,12 +210,17 @@ pub fn stream(
             Taken::Frame => std::mem::swap(&mut frame, &mut shown),
         }
 
-        transport.send(&shown)?;
-        stats.sent(clock.now() - now);
+        let delivery = transport.send(&shown)?;
         last_sent = Some(now);
-        recent.push_back(now);
-        on_sent(&shown);
+        if delivery == Delivery::Sent {
+            stats.sent(clock.now() - now);
+            recent.push_back(now);
+            on_sent(&shown);
+        }
         transport.wait_ready(clock, stats.settle())?;
+        if let Ok(mut panel) = stats.panel.lock() {
+            *panel = transport.status();
+        }
     }
     Ok(())
 }
@@ -224,13 +256,17 @@ pub fn start_stream(
     pacing_ms: u64,
     on_sent: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<StreamerHandle> {
-    let mut transport = PanelTransport::open()?;
+    let (mut transport, mode) = transport::open()?;
     let stats = StreamerStats::new(pacing_ms);
+    info!("{}", mode.message());
+    if let Ok(mut m) = stats.mode.lock() {
+        *m = Some(mode);
+    }
     let thread_stats = stats.clone();
     let join_handle = thread::spawn(move || {
-        info!("Streaming started, {pacing_ms} ms wait after each frame");
+        info!("Streaming started");
         let clock = SystemClock::new();
-        if let Err(e) = stream(&mut source, &mut transport, &clock, &thread_stats, FRAME_RAW_SIZE, on_sent) {
+        if let Err(e) = stream(&mut source, &mut *transport, &clock, &thread_stats, FRAME_RAW_SIZE, on_sent) {
             error!("Streaming failed: {e:#}");
             if let Ok(mut error) = thread_stats.error.lock() {
                 *error = Some(format!("{e:#}"));

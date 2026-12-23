@@ -141,6 +141,8 @@ pub struct StreamGuiApp {
     pacing_ms: u64,
     /// Lets the user select a wait that may tear
     allow_short_pacing: bool,
+    /// How the running stream sends its frames
+    connection_message: String,
 
     // Streaming state
     stream: Option<StreamerHandle>,
@@ -214,6 +216,7 @@ impl StreamGuiApp {
             seek_to: None,
             pacing_ms: DEFAULT_PACING_MS,
             allow_short_pacing: false,
+            connection_message: String::new(),
             stream: None,
             stats: StreamerStats::new(DEFAULT_PACING_MS),
             active_frame: Arc::new(Mutex::new(initial_buf)),
@@ -406,6 +409,7 @@ impl StreamGuiApp {
         match started {
             Ok(stream) => {
                 self.stats = stream.stats().clone();
+                self.connection_message = self.stats.mode().map(|m| m.message()).unwrap_or_default();
                 self.stream = Some(stream);
             }
             Err(e) => self.status_message = format!("Device Error: {e:#}"),
@@ -437,7 +441,7 @@ impl eframe::App for StreamGuiApp {
                 let message = self.stats.error().map_or("Stream stopped".to_string(), |e| format!("Stream stopped: {e}"));
                 self.stop_streaming(message);
             } else {
-                self.status_message = "Live Streaming Active".to_string();
+                self.status_message = format!("Live Streaming Active. {}", self.connection_message);
             }
 
             // Lockstep preview update: only update preview texture when worker transmits a new frame
@@ -853,6 +857,10 @@ impl eframe::App for StreamGuiApp {
 
                 ui.separator();
                 ui.heading("Hardware Pacing");
+                if self.stream.is_some() && !self.stats.needs_pacing() {
+                    ui.label("The custom firmware reports each frame it shows, so no wait is needed.");
+                    return;
+                }
                 let shortest = if self.allow_short_pacing { 0 } else { SAFE_PACING_MS };
                 ui.add(Slider::new(&mut self.pacing_ms, shortest..=1000).text("ms wait after each frame"));
                 if ui.checkbox(&mut self.allow_short_pacing, "Allow less than 200 ms (may tear)").changed()
