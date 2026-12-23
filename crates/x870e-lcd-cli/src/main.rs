@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 use image::DynamicImage;
 
+use x870e_lcd_assets::{extract::extract, list_packs, packs_dir, AssetPack, Skin};
 use x870e_lcd_core::{
     encode_to_jpeg, process_image, DisplayMode, FitMode, HardwareMonitor, HwLayout, LcdDevice,
     SensorMetric, SlotCatalog, SlotEntry, CUSTOM_SLOT_COUNT,
@@ -89,6 +90,12 @@ enum Commands {
         slot: Option<u8>,
     },
 
+    /// Extract, list and check asset packs (images, fonts, animations). Does not use the panel
+    Assets {
+        #[command(subcommand)]
+        command: AssetCommands,
+    },
+
     /// Run hardware telemetry daemon, updating CPU/GPU/fan stats
     Monitor {
         /// Update interval in seconds
@@ -106,6 +113,36 @@ enum Commands {
         /// Temperature threshold in Celsius for visual warning alert (e.g. 75, 80, 85, 90, 95, 100)
         #[arg(long)]
         temp_warning: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AssetCommands {
+    /// Make an asset pack from your own firmware file
+    Extract {
+        /// The firmware file (for example ALDR4-S7R7-0109.bin): fonts and icons
+        firmware: PathBuf,
+
+        /// The separate 56 MB preload image: animations, wallpapers and theme backgrounds
+        #[arg(long)]
+        preload: Option<PathBuf>,
+
+        /// Name of the new pack
+        #[arg(short, long, default_value = "firmware")]
+        name: String,
+
+        /// Replace a pack of that name
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List the installed packs
+    List,
+
+    /// Read every asset of a pack and report what is wrong or missing
+    Check {
+        /// Name of an installed pack, or the path of a directory
+        pack: PathBuf,
     },
 }
 
@@ -265,6 +302,8 @@ fn main() -> Result<()> {
             println!("✓ Image successfully uploaded and active in slot {}!", target_slot);
         }
 
+        Commands::Assets { command } => run_assets(command)?,
+
         Commands::Monitor { interval, layout, mut theme, temp_warning } => {
             let hw_layout: HwLayout = layout.into();
             theme = if hw_layout == HwLayout::Multi { 3 } else { theme.min(4) };
@@ -354,6 +393,53 @@ fn parse_slot(text: &str) -> Result<u8, String> {
         .ok()
         .filter(|slot| (0..=last).contains(slot))
         .ok_or_else(|| format!("the panel has the custom image slots 0 to {last}"))
+}
+
+fn run_assets(command: AssetCommands) -> Result<()> {
+    let dir = packs_dir();
+    match command {
+        AssetCommands::Extract { firmware, preload, name, force } => {
+            let done = extract(&firmware, preload.as_deref(), &dir, &name, force).with_context(
+                || format!("Could not extract {} (--force replaces a pack)", firmware.display()),
+            )?;
+            println!(
+                "✓ Extracted {} images, {} fonts and {} animations of {} to {}",
+                done.images, done.fonts, done.animations, done.firmware, done.path.display()
+            );
+            if preload.is_none() {
+                println!(
+                    "  The firmware file has no animations, wallpapers or theme backgrounds. They are\n  \
+                     in the panel's separate preload image (--preload)."
+                );
+            }
+            println!("  These assets belong to ASUS: keep the pack to yourself.");
+        }
+
+        AssetCommands::List => {
+            let packs = list_packs(&dir);
+            println!("{} pack(s) in {}", packs.len(), dir.display());
+            for pack in packs {
+                match pack.manifest {
+                    Ok(m) => println!(
+                        "{:<24} {} ({} images, {} fonts, {} animations)",
+                        pack.id, m.name, m.images.len(), m.fonts.len(), m.animations.len()
+                    ),
+                    Err(e) => println!("{:<24} cannot be used: {e}", pack.id),
+                }
+            }
+        }
+
+        AssetCommands::Check { pack } => {
+            let installed = dir.join(&pack);
+            let pack = AssetPack::open(if installed.is_dir() { &installed } else { &pack })?;
+            let problems = pack.problems();
+            problems.iter().for_each(|p| println!("✗ {p}"));
+            println!("Not in the pack: {}", Skin::from_pack(&pack).missing().join(", "));
+            anyhow::ensure!(problems.is_empty(), "{} asset(s) cannot be used", problems.len());
+            println!("✓ All assets of \"{}\" can be used.", pack.manifest.name);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

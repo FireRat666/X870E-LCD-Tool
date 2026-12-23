@@ -1,0 +1,133 @@
+//! Writes an asset pack from the user's own firmware file.
+
+use std::path::{Path, PathBuf};
+
+use crate::firmware::{preload, Firmware};
+use crate::pack::{check_pack_id, AnimationEntry, FontEntry, Manifest, MANIFEST};
+use crate::{read_limited, AssetError, AssetPack, Result};
+
+const MAX_FIRMWARE: u64 = 64 * 1024 * 1024;
+
+/// What was written.
+#[derive(Debug, Clone)]
+pub struct Extracted {
+    pub path: PathBuf,
+    pub firmware: &'static str,
+    pub images: usize,
+    pub fonts: usize,
+    pub animations: usize,
+}
+
+/// Extracts `firmware` (and, if given, the separate preload image) to `packs_dir/id`. The
+/// pack appears only when it is complete. An existing pack is replaced if `overwrite` is
+/// set.
+pub fn extract(
+    firmware: &Path,
+    preload_image: Option<&Path>,
+    packs_dir: &Path,
+    id: &str,
+    overwrite: bool,
+) -> Result<Extracted> {
+    check_pack_id(id)?;
+    let target = packs_dir.join(id);
+    if target.exists() {
+        if !overwrite {
+            return Err(AssetError::Pack(format!("the pack \"{id}\" already exists")));
+        }
+        // Only ever replace something that is a pack.
+        AssetPack::open(&target)?;
+    }
+    let data = read_limited(firmware, MAX_FIRMWARE)?;
+    let firmware = Firmware::identify(&data)?;
+    let preload_data = match preload_image {
+        Some(path) => Some(read_limited(path, preload::SIZE as u64)?),
+        None => None,
+    };
+    let videos = preload_data.as_deref().map(preload::assets).transpose()?.unwrap_or_default();
+
+    create_dir(packs_dir)?;
+    let work = packs_dir.join(format!(".{id}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let written = write_pack(&work, &firmware, &videos).and_then(|manifest| {
+        if target.exists() {
+            std::fs::remove_dir_all(&target).map_err(|e| io(&target, e))?;
+        }
+        std::fs::rename(&work, &target).map_err(|e| io(&target, e))?;
+        Ok(manifest)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let manifest = written?;
+    Ok(Extracted {
+        path: target,
+        firmware: firmware.version.name,
+        images: manifest.images.len(),
+        fonts: manifest.fonts.len(),
+        animations: manifest.animations.len(),
+    })
+}
+
+fn io(path: &Path, source: std::io::Error) -> AssetError {
+    AssetError::Io { path: path.to_path_buf(), source }
+}
+
+fn create_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|e| io(path, e))
+}
+
+fn write(path: &Path, data: &[u8]) -> Result<()> {
+    std::fs::write(path, data).map_err(|e| io(path, e))
+}
+
+fn json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|e| AssetError::Manifest(e.to_string()))
+}
+
+fn write_pack(dir: &Path, firmware: &Firmware, videos: &[(&str, &[u8])]) -> Result<Manifest> {
+    for part in ["images", "fonts", "animations"] {
+        create_dir(&dir.join(part))?;
+    }
+    let version = firmware.version;
+    let mut manifest = Manifest::new(&format!("ASUS firmware {}", version.name));
+    manifest.source = format!("extracted from {}; for personal use, do not share", version.name);
+    let save = |file: &str, result: image::ImageResult<()>| {
+        result.map_err(|e| AssetError::Image(format!("{file}: {e}")))
+    };
+    for (name, image) in firmware.images()? {
+        let file = format!("images/{name}.png");
+        save(&file, image.save(dir.join(&file)))?;
+        manifest.images.insert(name.to_string(), file);
+    }
+    for (name, font) in firmware.fonts()? {
+        let atlas = format!("fonts/{name}.png");
+        let (form, image) = font.to_file(&atlas);
+        save(&atlas, image.save(dir.join(&atlas)))?;
+        let file = format!("fonts/{name}.json");
+        write(&dir.join(&file), &json(&form)?)?;
+        manifest.fonts.insert(name.to_string(), FontEntry::Bitmap { file });
+    }
+    for (name, data) in videos {
+        if data.starts_with(b"RIFF") {
+            let file = format!("animations/{name}.avi");
+            write(&dir.join(&file), data)?;
+            manifest.animations.insert(name.to_string(), AnimationEntry::Avi { file });
+        } else if data.starts_with(&[0xFF, 0xD8]) {
+            let file = format!("images/{name}.jpg");
+            write(&dir.join(&file), data)?;
+            manifest.images.insert(name.to_string(), file);
+        } else {
+            let text = format!("preload image: {name} is neither AVI nor JPEG");
+            return Err(AssetError::Firmware(text));
+        }
+    }
+    for (name, [r, g, b]) in [
+        ("label", version.colors.label),
+        ("value", version.colors.value),
+        ("title", version.colors.title),
+    ] {
+        manifest.colors.insert(name.to_string(), format!("#{r:02X}{g:02X}{b:02X}"));
+    }
+    write(&dir.join(MANIFEST), &json(&manifest)?)?;
+    Ok(manifest)
+}

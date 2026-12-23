@@ -1,0 +1,16 @@
+[package]
+name = "x870e-lcd-assets"
+description = "Asset packs (images, fonts, animations) for the X870E LCD tool, and an extractor for the user's own firmware"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph = { workspace = true }
+epaint_default_fonts = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
