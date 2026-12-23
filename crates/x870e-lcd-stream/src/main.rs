@@ -1,10 +1,13 @@
 //! ASUS ROG Crosshair X870E LCD Live Streamer (CLI & GUI).
 
+mod clock;
 mod font;
 mod gui;
 mod media;
+mod playback;
 mod renderer;
 mod streamer;
+mod transport;
 mod video;
 
 use std::io::{self, Read};
