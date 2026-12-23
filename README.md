@@ -440,7 +440,7 @@ The tool is only for the **ROG Crosshair X870E Extreme**. It asks which motherbo
    ```bash
    sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-patched-0109.bin
    ```
-   `sudo` is needed because the udev rules of this project cover the normal mode only, not the Update Mode.
+   `sudo` is the safe choice: older udev rules of this project cover the normal mode only, not the Update Mode. The current ones cover both.
 
 3. **If flashing fails in the middle**: **leave the power on**, do not shut down, restart or suspend. The panel is not restarted and should still be in Update Mode. Run the tool again:
    ```bash
