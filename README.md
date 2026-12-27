@@ -143,8 +143,8 @@ wallpapers itself, so the preview can only show them if you have them in an asse
 - **Your Animations**: with the custom firmware, your own animation or picture full screen or behind the
   hardware monitor, at the start and on standby. The tab converts a video, plays it in the preview at its
   real speed, uploads it and says what the panel makes of it.
-- **Assets**: extract an asset pack from your firmware file, select a pack and see what it
-  provides.
+- **Assets**: extract an asset pack from your firmware file, select a pack, see all its images and what
+  the preview uses, and preview the panel's warning screen.
 
 The preview is made after the panel of the X870E Extreme. With a Glacial it is only a rough guide, and
 the window says so.

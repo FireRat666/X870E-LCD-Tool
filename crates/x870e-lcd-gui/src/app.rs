@@ -50,6 +50,8 @@ pub enum View {
     Slot(u8),
     /// The user's own file with this number, full screen
     Own(u32),
+    /// The panel's own warning screen, with a made-up text. Preview only.
+    Warning,
     Off,
 }
 
@@ -63,6 +65,7 @@ impl View {
             View::Animation(n) => format!("Built-in animation {n}"),
             View::Slot(n) => format!("Custom image in slot {n}"),
             View::Own(_) => "Your animation".to_string(),
+            View::Warning => "Warning screen (sample text)".to_string(),
             View::Off => "Screen off".to_string(),
         }
     }
@@ -117,6 +120,22 @@ pub enum Connection {
     Connecting,
     Connected(LcdModel),
     Disconnected(String),
+}
+
+/// An image of the selected pack, for the Assets tab.
+pub struct GalleryImage {
+    pub name: String,
+    /// Small picture and the size of the original, or why it cannot be read.
+    pub picture: Result<(egui::TextureHandle, [u32; 2]), String>,
+}
+
+impl GalleryImage {
+    fn new(ctx: &egui::Context, item: worker::GalleryItem) -> Self {
+        let picture = item.picture.map(|(small, size)| {
+            (ctx.load_texture(format!("gallery_{}", item.name), small, Default::default()), size)
+        });
+        Self { name: item.name, picture }
+    }
 }
 
 pub struct Message {
@@ -190,6 +209,8 @@ pub struct App {
     pub pack: Option<String>,
     pub skin: Arc<Skin>,
     pub skin_loading: bool,
+    /// All images of the selected pack
+    pub gallery: Vec<GalleryImage>,
     pub firmware_path: Option<PathBuf>,
     pub preload_path: Option<PathBuf>,
     pub mb_manager_path: Option<PathBuf>,
@@ -275,6 +296,7 @@ impl App {
             pack: None,
             skin: Arc::new(Skin::built_in()),
             skin_loading: false,
+            gallery: Vec::new(),
             firmware_path: None,
             preload_path: None,
             mb_manager_path: None,
@@ -376,6 +398,8 @@ impl App {
             View::Slot(n) => self.send(Command::Mode(DisplayMode::CustomSlot(n))),
             // Only the tab of the animations can show it, because it knows the slot.
             View::Own(_) => return,
+            // The tool has no command for it.
+            View::Warning => return,
             View::Off => {
                 self.before_off = self.on_panel.filter(|v| *v != View::Off);
                 self.send(Command::Mode(DisplayMode::Off));
@@ -471,9 +495,9 @@ impl App {
         self.events.run(move || {
             let skin = match &id {
                 Some(id) => AssetPack::open(&packs_dir().join(id))
-                    .map(|pack| Arc::new(Skin::from_pack(&pack)))
+                    .map(|pack| (Arc::new(Skin::from_pack(&pack)), worker::load_gallery(&pack)))
                     .map_err(|e| format!("The pack \"{id}\" cannot be used: {e}")),
-                None => Ok(Arc::new(Skin::built_in())),
+                None => Ok((Arc::new(Skin::built_in()), Vec::new())),
             };
             WindowEvent::SkinLoaded { id, skin }
         });
@@ -633,8 +657,9 @@ impl App {
             WindowEvent::SkinLoaded { id, skin } => {
                 self.skin_loading = false;
                 match skin {
-                    Ok(skin) => {
+                    Ok((skin, gallery)) => {
                         self.skin = skin;
+                        self.gallery = gallery.into_iter().map(|item| GalleryImage::new(ctx, item)).collect();
                         self.pack = id;
                     }
                     Err(error) => self.fail(error),
@@ -762,6 +787,8 @@ impl App {
         } else if self.on_panel == Some(self.view) {
             let text = if self.live { "On the panel, updated live" } else { "On the panel" };
             style::note(ui, text, style::GREEN);
+        } else if self.view == View::Warning {
+            style::note(ui, "Preview only: this tool cannot show it on the panel", style::AMBER);
         } else {
             style::note(ui, "Preview only: press Show on panel to send it", style::AMBER);
         }
@@ -797,6 +824,11 @@ impl App {
             View::Monitor(_, theme) => Some(roles::theme(theme)),
             View::Wallpaper(n) => Some(roles::wallpaper(n)),
             View::Animation(n) => Some(roles::animation(n)),
+            // As the renderer chooses it
+            View::Warning if self.skin.is_from_pack(roles::WARNING_BACKGROUND) => {
+                Some(roles::WARNING_BACKGROUND.to_string())
+            }
+            View::Warning => Some(roles::theme(4)),
             View::Slot(_) | View::Own(_) | View::Off => None,
         };
         let skin = self.skin.clone();
@@ -836,6 +868,10 @@ impl App {
             View::Own(_) => own.map_or_else(|| Screen::Unknown("NO FILE".into()), Screen::Own),
             View::Wallpaper(n) => Screen::Wallpaper(n),
             View::Animation(n) => Screen::Animation(n),
+            View::Warning => Screen::Warning {
+                title: "CPU TEMP".to_string(),
+                value: "95.5\u{2103}".to_string(),
+            },
             View::Off => Screen::Off,
             View::Slot(n) => match self.slot_picture(n) {
                 Some(picture) => Screen::Picture(picture),
@@ -904,9 +940,15 @@ impl App {
                     self.crop = Some(CropWindow::new(ctx, name, 3, image, shown, self.quality));
                 }
             }
-            // the smallest window
+            // the images of the selected pack and the warning screen
             7 => {
                 self.crop = None;
+                self.tab = Tab::Assets;
+                self.look_at(View::Warning);
+                wait = self.skin_loading;
+            }
+            // the smallest window
+            8 => {
                 self.tab = Tab::Assets;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(740.0, 520.0)));
             }

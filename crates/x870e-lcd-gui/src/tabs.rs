@@ -7,7 +7,7 @@ use x870e_lcd_assets::roles::{self, FONT_ROLES};
 use x870e_lcd_assets::{extract::extract, list_packs, packs_dir};
 use x870e_lcd_core::{HwLayout, SensorMetric, CUSTOM_SLOT_COUNT};
 
-use crate::app::{layout_name, App, View};
+use crate::app::{layout_name, App, GalleryImage, View};
 use crate::crop::scaling;
 use crate::style::{self, button, hint, note, primary_button, row, section};
 use crate::worker::{color_image, WindowEvent};
@@ -430,6 +430,11 @@ impl App {
             self.source_row(ui, "Fonts", &fonts, "free font of the same size");
             let icons = [roles::WARNING_ICON, roles::DIVIDER].map(String::from);
             self.source_row(ui, "Warning icons", &icons, "simple shapes");
+            row(ui, "Warning screen", |ui| {
+                if button(ui, "Show in the preview", None) {
+                    self.look_at(View::Warning);
+                }
+            });
             self.source_row(ui, "Theme backgrounds", &(0..=4).map(roles::theme).collect::<Vec<_>>(), "black");
             self.source_row(ui, "Animations", &(0..=1).map(roles::animation).collect::<Vec<_>>(), "not shown");
             self.source_row(ui, "Wallpapers", &(0..=5).map(roles::wallpaper).collect::<Vec<_>>(), "not shown");
@@ -438,6 +443,10 @@ impl App {
                 note(ui, problem, style::ERROR);
             }
         });
+
+        if self.pack.is_some() {
+            section(ui, &format!("Images in the pack ({})", self.gallery.len()), |ui| self.gallery(ui));
+        }
 
         section(ui, "Extract from your firmware", |ui| {
             row(ui, "Firmware file", |ui| {
@@ -497,6 +506,20 @@ impl App {
             });
             hint(ui, "The extracted assets belong to ASUS. They stay on this computer; do not share them.");
         });
+    }
+
+    /// All images of the pack, also those the preview has no use for.
+    fn gallery(&self, ui: &mut Ui) {
+        if self.gallery.is_empty() {
+            hint(ui, "This pack has no images.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for image in &self.gallery {
+                gallery_card(ui, image, self.skin.is_from_pack(&image.name));
+            }
+        });
+        hint(ui, "This tool draws with the images that have a green name. It has no use for the others.");
     }
 
     fn start_extraction(&mut self) {
@@ -596,6 +619,42 @@ fn card(ui: &mut Ui, picture: Option<&egui::TextureHandle>, title: &str, detail:
     let width = if active { 2.0_f32 } else { 1.0_f32 };
     painter.rect_stroke(rect, 6.0, Stroke::new(width, edge), egui::StrokeKind::Inside);
     response
+}
+
+/// An image of the pack in its own shape, with its name and size.
+fn gallery_card(ui: &mut Ui, image: &GalleryImage, used: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(124.0, 144.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(26, 26, 36));
+    // Grey, because the images are partly transparent and either white or dark
+    let back = egui::Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::new(112.0, 102.0));
+    painter.rect_filled(back, 3.0, Color32::from_rgb(78, 78, 88));
+    let line = |at: egui::Pos2, text: &str, size: f32, color: Color32| {
+        painter.text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), color);
+    };
+    let detail = match &image.picture {
+        Ok((texture, [w, h])) => {
+            let room = back.shrink(4.0).size();
+            let size = texture.size_vec2();
+            let size = size * (room.x / size.x).min(room.y / size.y).min(1.0);
+            let place = egui::Rect::from_center_size(back.center(), size);
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0));
+            painter.image(texture.id(), place, uv, Color32::WHITE);
+            format!("{w} x {h}")
+        }
+        Err(_) => {
+            line(back.center(), "cannot be read", 11.0, style::ERROR);
+            String::new()
+        }
+    };
+    let color = if used { style::GREEN } else { Color32::WHITE };
+    line(pos2(rect.center().x, rect.max.y - 24.0), &shorten(&image.name, 18), 11.0, color);
+    line(pos2(rect.center().x, rect.max.y - 10.0), &detail, 9.5, style::DIM);
+    response.on_hover_text(match &image.picture {
+        Ok(_) if used => format!("{}\nUsed by this tool", image.name),
+        Ok(_) => format!("{}\nNot used by this tool", image.name),
+        Err(error) => format!("{}\n{error}", image.name),
+    });
 }
 
 /// The button to erase an image, in the corner of its card.

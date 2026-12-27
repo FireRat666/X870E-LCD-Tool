@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use image::{DynamicImage, RgbImage};
 
-use x870e_lcd_assets::Skin;
+use x870e_lcd_assets::{AssetPack, Skin};
 use x870e_lcd_core::animation::{AnimationError, Animations, Capabilities, FileKind, Slot, State, Step, Storage};
 use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_model::PanelModel;
@@ -101,7 +101,7 @@ pub enum WindowEvent {
     OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
     Converted(Result<crate::animations::OwnFile, Option<String>>),
     Extracted(Result<x870e_lcd_assets::extract::Extracted, String>),
-    SkinLoaded { id: Option<String>, skin: Result<Arc<Skin>, String> },
+    SkinLoaded { id: Option<String>, skin: Result<(Arc<Skin>, Vec<GalleryItem>), String> },
     /// A dialog was closed without a choice, or a file could not be read.
     Nothing(Option<String>),
 }
@@ -474,6 +474,31 @@ pub fn load_image(path: &std::path::Path, slot: u8) -> WindowEvent {
     }
 }
 
+/// An image of a pack, made small for the Assets tab.
+pub struct GalleryItem {
+    pub name: String,
+    /// The small picture and the size of the original.
+    pub picture: Result<(egui::ColorImage, [u32; 2]), String>,
+}
+
+/// Reads all images of a pack, whatever they are called.
+pub fn load_gallery(pack: &AssetPack) -> Vec<GalleryItem> {
+    const SIDE: u32 = 208;
+    let load = |name: &String| {
+        let image = pack.image(name).map_err(|e| e.to_string())?.ok_or("not in the pack")?;
+        let (w, h) = image.dimensions();
+        let small = if w.max(h) > SIDE {
+            let side = |n: u32| (u64::from(n) * u64::from(SIDE) / u64::from(w.max(h))).max(1) as u32;
+            image::imageops::thumbnail(&image, side(w), side(h))
+        } else {
+            image
+        };
+        let size = [small.width() as usize, small.height() as usize];
+        Ok((egui::ColorImage::from_rgba_unmultiplied(size, small.as_raw()), [w, h]))
+    };
+    pack.manifest.images.keys().map(|name| GalleryItem { name: name.clone(), picture: load(name) }).collect()
+}
+
 pub fn color_image(image: &RgbImage) -> egui::ColorImage {
     egui::ColorImage::from_rgb([image.width() as usize, image.height() as usize], image.as_raw())
 }
@@ -481,6 +506,26 @@ pub fn color_image(image: &RgbImage) -> egui::ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gallery_has_every_image_whatever_its_name() {
+        let dir = std::env::temp_dir().join(format!("x870e-gallery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::new(621, 10).save(dir.join("wide.png")).unwrap();
+        image::RgbaImage::new(20, 30).save(dir.join("small.png")).unwrap();
+        let manifest = r#"{"format": "x870e-lcd-assets", "version": 1, "name": "t",
+            "images": {"divider": "wide.png", "image-07": "small.png", "lost": "lost.png"}}"#;
+        std::fs::write(dir.join("pack.json"), manifest).unwrap();
+        let gallery = load_gallery(&AssetPack::open(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let names: Vec<_> = gallery.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["divider", "image-07", "lost"]);
+        let sizes = |i: usize| gallery[i].picture.as_ref().map(|(small, size)| (small.size, *size)).unwrap();
+        assert_eq!(sizes(0), ([208, 3], [621, 10]));
+        assert_eq!(sizes(1), ([20, 30], [20, 30]));
+        assert!(gallery[2].picture.is_err());
+    }
 
     #[test]
     fn the_demo_reports_the_chosen_model() {
