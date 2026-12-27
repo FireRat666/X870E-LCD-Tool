@@ -33,7 +33,14 @@ pub trait FrameDecoder: Send {
     fn read(&mut self, frame: &mut [u8]) -> Result<Option<FrameTime>>;
     /// Continues at `position`. `false` if the source cannot do this.
     fn seek(&mut self, position: Duration) -> Result<bool>;
+    /// Makes a `read` that is waiting in another thread return soon. The decoder can only go on
+    /// with a seek after that. `None` if this is not possible.
+    fn interrupter(&self) -> Option<Interrupt> {
+        None
+    }
 }
+
+pub type Interrupt = Box<dyn Fn() + Send + Sync>;
 
 struct Slot {
     frame: Vec<u8>,
@@ -80,6 +87,7 @@ pub enum Taken {
 /// A playing source. Dropping it ends the thread.
 pub struct Playback {
     shared: Arc<Shared>,
+    interrupt: Option<Interrupt>,
 }
 
 impl Playback {
@@ -97,10 +105,11 @@ impl Playback {
             paused: AtomicBool::new(false),
             seek: Mutex::new(None),
         });
+        let interrupt = decoder.interrupter();
         let (thread_shared, thread_clock) = (shared.clone(), clock.for_thread());
         // Never joined: a read from a pipe can block for as long as nothing is written to it.
         thread::spawn(move || play(decoder, frame_size, &thread_shared, &*thread_clock));
-        Self { shared }
+        Self { shared, interrupt }
     }
 
     /// Exchanges `frame` for the newest frame, if there is one that was not taken yet.
@@ -123,7 +132,13 @@ impl Playback {
 
     /// Continues at `position`, also after the end. Shows one frame if it is paused.
     pub fn seek(&self, position: Duration) {
-        *self.shared.requested_seek() = Some(position);
+        // The thread takes the request only after the interruption, or that would hit the
+        // decoder at its new position.
+        let mut request = self.shared.requested_seek();
+        *request = Some(position);
+        if let Some(interrupt) = &self.interrupt {
+            interrupt();
+        }
     }
 
     /// Position of the newest frame
@@ -144,6 +159,9 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(interrupt) = &self.interrupt {
+            interrupt();
+        }
     }
 }
 
@@ -167,6 +185,7 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
                     (show_one, ended) = (true, false);
                     let mut slot = shared.slot();
                     (slot.ended, slot.fresh, slot.position) = (false, false, position);
+                    slot.error = None;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -174,6 +193,8 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
                     shared.stop_with(Some(e));
                 }
             }
+            // A stop or another seek during this one had nothing to interrupt.
+            continue;
         }
         if ended || shared.paused.load(Ordering::Relaxed) && !show_one {
             anchor = None;
@@ -185,6 +206,8 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
             Some(time) => time,
             None => match decoder.read(&mut frame) {
                 Ok(Some(time)) => time,
+                // Interrupted: this is not the end of the source.
+                _ if shared.stop.load(Ordering::Relaxed) || shared.requested_seek().is_some() => continue,
                 Ok(None) => {
                     ended = true;
                     shared.stop_with(None);
@@ -272,5 +295,90 @@ impl<R: Read + Send> FrameDecoder for RawPipe<R> {
 
     fn seek(&mut self, _position: Duration) -> Result<bool> {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    /// Fails or blocks in `read` until it is told to go on at another position.
+    struct Stuck {
+        blocks: bool,
+        wake: (Arc<Mutex<Sender<()>>>, Receiver<()>),
+        /// Tells the test when it is dropped
+        _alive: Sender<()>,
+        sought: bool,
+    }
+
+    fn stuck(blocks: bool) -> (Stuck, Receiver<()>) {
+        let ((wake, woken), (alive, dropped)) = (channel(), channel());
+        (Stuck { blocks, wake: (Arc::new(Mutex::new(wake)), woken), _alive: alive, sought: false }, dropped)
+    }
+
+    impl FrameDecoder for Stuck {
+        fn read(&mut self, frame: &mut [u8]) -> Result<Option<FrameTime>> {
+            if self.sought {
+                frame.fill(7);
+                return Ok(Some(FrameTime::At(Duration::ZERO)));
+            }
+            if self.blocks {
+                self.wake.1.recv()?;
+                return Ok(None);
+            }
+            anyhow::bail!("broken")
+        }
+        fn seek(&mut self, _: Duration) -> Result<bool> {
+            self.sought = true;
+            Ok(true)
+        }
+        fn interrupter(&self) -> Option<Interrupt> {
+            let wake = self.wake.0.clone();
+            Some(Box::new(move || {
+                let _ = wake.lock().unwrap().send(());
+            }))
+        }
+    }
+
+    fn wait(mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "it does not go on");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_blocked_decoder_is_interrupted() {
+        let mut frame = vec![0; 4];
+        let (decoder, _) = stuck(true);
+        let playback = Playback::start(decoder, 4, &SystemClock::new());
+        thread::sleep(Duration::from_millis(20));
+        playback.seek(Duration::ZERO);
+        wait(|| match playback.take(&mut frame).unwrap() {
+            Taken::End => panic!("the interruption is not the end"),
+            taken => taken == Taken::Frame,
+        });
+        assert_eq!(frame, [7; 4]);
+
+        let (decoder, dropped) = stuck(true);
+        let playback = Playback::start(decoder, 4, &SystemClock::new());
+        thread::sleep(Duration::from_millis(20));
+        drop(playback);
+        let gone = dropped.recv_timeout(Duration::from_secs(10));
+        assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn an_error_is_forgotten_after_a_seek_that_works() {
+        let playback = Playback::start(stuck(false).0, 4, &SystemClock::new());
+        wait(|| playback.ended());
+        playback.seek(Duration::ZERO);
+        let mut frame = vec![0; 4];
+        wait(|| playback.shared.slot().fresh);
+        assert!(playback.shared.slot().error.is_none());
+        assert_eq!(playback.take(&mut frame).unwrap(), Taken::Frame);
     }
 }

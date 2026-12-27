@@ -84,7 +84,11 @@ impl CropWindow {
         }
     }
 
-    pub fn set_preview(&mut self, ctx: &egui::Context, image: egui::ColorImage, kilobytes: usize) {
+    /// Ignores a preview that a window which is closed now has asked for.
+    pub fn set_preview(&mut self, ctx: &egui::Context, of: &Arc<DynamicImage>, image: egui::ColorImage, kilobytes: usize) {
+        if !Arc::ptr_eq(of, &self.image) {
+            return;
+        }
         self.running = false;
         self.kilobytes = kilobytes;
         self.preview = Some(ctx.load_texture("crop_preview", image, Default::default()));
@@ -102,7 +106,7 @@ impl CropWindow {
             let picture = framing.apply(&image);
             let bytes = encode_to_jpeg(&picture, framing.quality).map_or(0, |jpeg| jpeg.len());
             let small = image::imageops::thumbnail(&picture, 360, 640);
-            WindowEvent::CropPreview { image: color_image(&small), kilobytes: bytes.div_ceil(1024) }
+            WindowEvent::CropPreview { of: image, image: color_image(&small), kilobytes: bytes.div_ceil(1024) }
         });
     }
 
@@ -368,10 +372,13 @@ mod tests {
 
         crop.update_preview(&events);
         assert!(crop.running);
-        let Ok(Event::Window(WindowEvent::CropPreview { image, kilobytes })) = rx.recv() else {
+        let Ok(Event::Window(WindowEvent::CropPreview { of, image, kilobytes })) = rx.recv() else {
             panic!("no preview");
         };
-        crop.set_preview(&ctx, image, kilobytes);
+        let other = Arc::new(DynamicImage::ImageRgb8(RgbImage::new(100, 100)));
+        crop.set_preview(&ctx, &other, image.clone(), 9999);
+        assert!(crop.running && crop.preview.is_none(), "that of another window is ignored");
+        crop.set_preview(&ctx, &of, image, kilobytes);
         assert!(crop.preview.is_some());
         assert!(!crop.running && crop.asked == Some(crop.framing));
         assert!(crop.kilobytes > 0);

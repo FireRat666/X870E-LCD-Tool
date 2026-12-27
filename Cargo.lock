@@ -4221,6 +4221,7 @@ dependencies = [
  "hidapi",
  "image",
  "jpeg-encoder",
+ "libc",
  "rusb",
  "serde",
  "serde_json",

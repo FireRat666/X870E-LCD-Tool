@@ -174,6 +174,41 @@ fn a_pack_cannot_reach_other_files() {
 }
 
 #[test]
+fn frames_that_cannot_be_decoded_are_found() {
+    let dir = Dir::new("frames");
+    dir.write("first/1.png", "no picture");
+    dir.png("second/1.png", [9; 4]);
+    dir.write("second/2.png", "no picture");
+    dir.write("pack.json", manifest(
+        r#", "animations": {"theme-1": {"type": "frames", "dir": "first", "fps": 10},
+                            "theme-2": {"type": "frames", "dir": "second", "fps": 10}}"#,
+    ));
+    let pack = AssetPack::open(&dir.0).unwrap();
+    assert_eq!(pack.problems().len(), 2, "{:#?}", pack.problems());
+    let skin = Skin::from_pack(&pack);
+    assert!(skin.animation("theme-1").is_none() && !skin.is_from_pack("theme-1"));
+    assert!(skin.animation("theme-2").is_some());
+    assert_eq!(skin.problems.len(), 1);
+}
+
+#[test]
+fn a_font_cannot_ask_for_gigabytes() {
+    let dir = Dir::new("font-size");
+    RgbaImage::new(1024, 1024).save(dir.0.join("atlas.png")).unwrap();
+    let glyphs: Vec<_> = (0..100)
+        .map(|c| format!(r#"{{"code": {c}, "x": 0, "y": 0, "w": 1024, "h": 1024, "top": 0, "left": 0, "advance": 1}}"#))
+        .collect();
+    let glyphs = glyphs.join(",");
+    dir.write("font.json", format!(
+        r#"{{"height": 9, "baseline": 8, "fallback": 63, "atlas": "atlas.png", "glyphs": [{glyphs}]}}"#
+    ));
+    dir.write("pack.json", manifest(r#", "fonts": {"value-large": {"type": "bitmap", "file": "font.json"}}"#));
+    let pack = AssetPack::open(&dir.0).unwrap();
+    assert!(pack.problems()[0].contains("limit"));
+    assert!(Skin::from_pack(&pack).problems[0].contains("limit"));
+}
+
+#[test]
 fn names_paths_and_colors() {
     assert!(check_relative("images/a.png").is_ok());
     for id in ["", ".hidden", "a/b", "..", "ä", &"x".repeat(65)] {

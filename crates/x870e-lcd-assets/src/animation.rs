@@ -15,7 +15,10 @@ const MAX_FRAME_FILE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Animation {
+    /// Time of each frame, unless `ends` says otherwise.
     pub frame_time: Duration,
+    /// When each frame ends, for a GIF: its frames can have different times.
+    ends: Vec<Duration>,
     source: Source,
 }
 
@@ -69,7 +72,7 @@ impl Animation {
         if frames.is_empty() {
             return error("no MJPEG frames in the AVI file");
         }
-        Ok(Self { frame_time: frame_duration(frame_time), source: Source::Mjpeg(data, frames) })
+        Ok(Self { frame_time: frame_duration(frame_time), ends: Vec::new(), source: Source::Mjpeg(data, frames) })
     }
 
     pub fn from_gif(data: &[u8]) -> Result<Self> {
@@ -80,11 +83,12 @@ impl Animation {
         limits.max_image_height = Some(4096);
         image::ImageDecoder::set_limits(&mut decoder, limits).map_err(failed)?;
         let mut frames = Vec::new();
-        let (mut total_ms, mut pixels) = (0u64, 0u64);
+        let (mut ends, mut end, mut pixels) = (Vec::new(), Duration::ZERO, 0u64);
         for frame in decoder.into_frames() {
             let frame = frame.map_err(failed)?;
             let (n, d) = frame.delay().numer_denom_ms();
-            total_ms += u64::from(n / d.max(1));
+            end += frame_duration((u64::from(n) * 1000 / u64::from(d.max(1))).try_into().unwrap_or(u32::MAX));
+            ends.push(end);
             let rgba = frame.into_buffer();
             pixels += u64::from(rgba.width()) * u64::from(rgba.height());
             if pixels > MAX_GIF_PIXELS || frames.len() == MAX_FRAMES {
@@ -95,8 +99,7 @@ impl Animation {
         if frames.is_empty() {
             return error("the GIF has no frames");
         }
-        let average = total_ms * 1000 / frames.len() as u64;
-        Ok(Self { frame_time: frame_duration(average as u32), source: Source::Decoded(frames) })
+        Ok(Self { frame_time: end / frames.len() as u32, ends, source: Source::Decoded(frames) })
     }
 
     /// Takes the PNG and JPEG files of a directory in the order of their names.
@@ -120,7 +123,7 @@ impl Animation {
             return error(format!("{} frames in {}", files.len(), dir.display()));
         }
         files.sort();
-        Ok(Self { frame_time: Duration::from_secs_f32(1.0 / fps), source: Source::Files(files) })
+        Ok(Self { frame_time: Duration::from_secs_f32(1.0 / fps), ends: Vec::new(), source: Source::Files(files) })
     }
 
     pub fn len(&self) -> usize {
@@ -137,7 +140,28 @@ impl Animation {
 
     /// The frame shown `elapsed` after the start; the animation repeats.
     pub fn index_at(&self, elapsed: Duration) -> usize {
-        (elapsed.as_micros() / self.frame_time.as_micros().max(1)) as usize % self.len().max(1)
+        match self.ends.last() {
+            Some(total) => {
+                let at = elapsed.as_micros() % total.as_micros().max(1);
+                self.ends.partition_point(|end| end.as_micros() <= at)
+            }
+            None => (elapsed.as_micros() / self.frame_time.as_micros().max(1)) as usize % self.len().max(1),
+        }
+    }
+
+    /// Time from `elapsed` until the next frame is due.
+    pub fn until_next(&self, elapsed: Duration) -> Duration {
+        let (at, end) = match self.ends.last() {
+            Some(total) => {
+                let at = elapsed.as_micros() % total.as_micros().max(1);
+                (at, self.ends[self.index_at(elapsed)].as_micros())
+            }
+            None => {
+                let time = self.frame_time.as_micros().max(1);
+                (elapsed.as_micros() % time, time)
+            }
+        };
+        Duration::from_micros((end - at) as u64)
     }
 
     pub fn frame(&self, index: usize) -> Result<RgbImage> {
@@ -202,6 +226,23 @@ mod tests {
         assert_eq!(a.index_at(Duration::from_millis(170)), 0);
         assert!(a.frame(1).unwrap().get_pixel(8, 8)[0].abs_diff(200) < 4);
         assert!(a.frame(3).is_err());
+    }
+
+    #[test]
+    fn gif_frames_keep_their_own_times() {
+        let mut data = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut data);
+        for (level, ms) in [(0, 100), (120, 500), (250, 200)] {
+            let picture = image::RgbaImage::from_pixel(4, 4, image::Rgba([level, level, level, 255]));
+            let delay = image::Delay::from_numer_denom_ms(ms, 1);
+            encoder.encode_frame(image::Frame::from_parts(picture, 0, 0, delay)).unwrap();
+        }
+        drop(encoder);
+        let a = Animation::from_gif(&data).unwrap();
+        let at = |ms| a.index_at(Duration::from_millis(ms));
+        assert_eq!([0, 99, 100, 599, 600, 799, 800, 900].map(at), [0, 0, 1, 1, 2, 2, 0, 1]);
+        let next = |ms| a.until_next(Duration::from_millis(ms)).as_millis();
+        assert_eq!([0, 100, 599, 600, 850].map(next), [100, 500, 1, 200, 50]);
     }
 
     #[test]

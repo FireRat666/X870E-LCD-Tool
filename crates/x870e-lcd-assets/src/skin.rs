@@ -72,7 +72,12 @@ impl Skin {
                     Ok(None) => {}
                     Err(e) => skin.problems.push(format!("image \"{name}\": {e}")),
                 }
-                match pack.animation(&name) {
+                // Frames are decoded when they are drawn: see first whether that works.
+                let animation = pack.animation(&name).and_then(|a| match a {
+                    Some(a) => a.frame(0).map(|_| Some(a)),
+                    None => Ok(None),
+                });
+                match animation {
                     Ok(Some(a)) => found = skin.animations.insert(name.clone(), a).is_none() || found,
                     Ok(None) => {}
                     Err(e) => skin.problems.push(format!("animation \"{name}\": {e}")),

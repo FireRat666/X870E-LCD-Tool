@@ -12,6 +12,8 @@ use crate::{AssetError, Result};
 /// Largest font, glyph and table sizes accepted from a file.
 const MAX_FONT_HEIGHT: u32 = 1024;
 const MAX_GLYPH_SIDE: u32 = 1024;
+/// All glyphs of a font together: they can overlap in the atlas, so its size is no limit.
+const MAX_FONT_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_GLYPHS: usize = 20_000;
 const MAX_KERNING: usize = 200_000;
 
@@ -127,6 +129,15 @@ impl BitmapFont {
         self.layout(text, |_, _| {})
     }
 
+    /// What `scaled` would make: the longest side of a glyph, and the pixels of all together.
+    pub fn scaled_size(&self, num: u32, den: u32) -> (u64, u64) {
+        let (num, den) = (u64::from(num.clamp(1, 1024)), u64::from(den.clamp(1, 1024)));
+        let side = |v: u32| (u64::from(v) * num).div_ceil(den);
+        self.glyphs.values().map(|g| (side(g.width), side(g.height))).fold((0, 0), |(longest, pixels), (w, h)| {
+            (longest.max(w).max(h), pixels.saturating_add(w.saturating_mul(h)))
+        })
+    }
+
     /// The font at another size: `num / den` of its own.
     pub fn scaled(&self, num: u32, den: u32) -> Self {
         let (num, den) = (num.clamp(1, 1024), den.clamp(1, 1024));
@@ -225,6 +236,11 @@ impl BitmapFont {
             atlas.to_luma8()
         };
         let in_range = |v: i32| v.unsigned_abs() <= 2 * MAX_GLYPH_SIDE;
+        let area = |g: &GlyphEntry| u64::from(g.w) * u64::from(g.h);
+        let pixels = file.glyphs.iter().map(area).fold(0, u64::saturating_add);
+        if pixels > MAX_FONT_PIXELS {
+            return error(format!("its glyphs have {pixels} pixels, the limit is {MAX_FONT_PIXELS}"));
+        }
         let mut glyphs = BTreeMap::new();
         for g in &file.glyphs {
             let fits = g.w <= MAX_GLYPH_SIDE

@@ -331,6 +331,78 @@ fn another_program_can_take_the_screen() {
     assert_eq!(panel.model.lock().unwrap().modes.last().unwrap()[1], 0x21, "its screen is left alone");
 }
 
+fn transport(panel: &Panel) -> JpegTransport<crate::panel_model::ModelLink> {
+    let mut link = panel.connect().unwrap();
+    let capabilities = choose_mode(&mut link).unwrap().1.unwrap();
+    let again = panel.clone();
+    let connect = Box::new(move || again.connect());
+    JpegTransport::new(link, capabilities, connect, test_encoder(100_000), Box::new(panel.clock.clone())).unwrap()
+}
+
+#[test]
+fn a_screen_taken_after_the_last_frame_is_left_alone() {
+    let show = |tells_screen| {
+        let panel = Panel::new(|m| m.tells_screen = tells_screen);
+        let mut transport = transport(&panel);
+        panel.clock.sleep(ms(400));
+        assert_eq!(transport.send(&[1; FRAME]).unwrap(), Delivery::Sent);
+        panel.clock.sleep(ms(200));
+        assert!(!transport.picture_pending().unwrap() && !transport.picture_lost().unwrap());
+        panel.model.lock().unwrap().show_other_screen(panel.clock.now());
+        transport.finish();
+        let modes = panel.model.lock().unwrap().modes.clone();
+        modes.last().unwrap()[1]
+    };
+    assert_eq!(show(true), 0x21);
+    assert_eq!(show(false), 0x11, "a panel that does not tell gets its wallpaper as before");
+}
+
+#[test]
+fn an_earlier_frame_does_not_hide_that_the_newest_was_skipped() {
+    // The first announcement is taken, the second is refused.
+    let panel = Panel::new(|m| m.busy = |n| n == 1);
+    let mut transport = transport(&panel);
+    panel.clock.sleep(ms(400));
+    assert_eq!(transport.send(&[1; FRAME]).unwrap(), Delivery::Sent);
+    assert_eq!(transport.send(&[2; FRAME]).unwrap(), Delivery::Skipped);
+    panel.clock.sleep(ms(200));
+    assert!(transport.picture_lost().unwrap());
+    assert_eq!(transport.shown, 1);
+    assert_eq!(transport.send(&[2; FRAME]).unwrap(), Delivery::Sent);
+    panel.clock.sleep(ms(200));
+    assert!(!transport.picture_lost().unwrap());
+}
+
+/// A source with one picture that ends at once
+#[test]
+fn the_last_picture_is_shown_before_the_stream_ends() {
+    let run = |change: fn(&mut Model), stop: bool| {
+        let panel = Panel::new(change);
+        let mut transport = transport(&panel);
+        let stats = StreamerStats::new(0);
+        let mut first = true;
+        let mut source = |_: &mut Vec<u8>, stats: &StreamerStats| {
+            if std::mem::take(&mut first) {
+                return Ok(Taken::Frame);
+            }
+            stats.running.store(!stop, std::sync::atomic::Ordering::SeqCst);
+            Ok(Taken::End)
+        };
+        stream(&mut source, &mut transport, &panel.clock, &stats, FRAME, |_| {}).unwrap();
+        transport.finish();
+        let shown = panel.model.lock().unwrap().shown.len();
+        (shown, panel.clock.now())
+    };
+    // The stream screen is not ready for the first announcements.
+    assert_eq!(run(|_| (), false).0, 1);
+    // Stopped by the user: no wait
+    let (shown, time) = run(|_| (), true);
+    assert!(shown == 0 && time < ms(300), "{time:?}");
+    // A panel that never takes it does not hold up the end for long.
+    let (shown, time) = run(|m| m.busy = |_| true, false);
+    assert!(shown == 0 && time < ms(6000), "{time:?}");
+}
+
 #[test]
 fn other_firmware_gets_raw_frames() {
     let panel = Panel::new(|m| m.firmware = Firmware::Stock);

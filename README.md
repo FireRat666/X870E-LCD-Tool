@@ -109,14 +109,14 @@ sudo install -Dm755 target/release/x870e-lcd-flash /usr/local/bin/
 To control the LCD panel and upload images without needing `sudo`, install the included udev rule:
 
 ```bash
-sudo cp udev/99-x870e-lcd.rules /etc/udev/rules.d/
+sudo rm -f /etc/udev/rules.d/99-x870e-lcd.rules   # from older versions
+sudo cp udev/70-x870e-lcd.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Ensure your user belongs to the `plugdev` group (if used by your distribution):
-```bash
-sudo usermod -aG plugdev $USER
-```
+The rule gives access to the user who is logged in at the computer itself (`uaccess` of systemd-logind).
+Older versions gave it to every account, which would also have let any program replace the panel's firmware.
+Over SSH, or in a service that runs while nobody is logged in, use `sudo` or a rule of your own for a group.
 
 ---
 

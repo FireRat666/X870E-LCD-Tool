@@ -45,6 +45,8 @@ struct Sim {
     blocks: usize,
     glacial: bool,
     cannot_open: bool,
+    /// The bus cannot be read in this time (ms after the last start)
+    unreadable: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -85,6 +87,7 @@ impl SimBus {
             blocks: 0,
             glacial: false,
             cannot_open: false,
+            unreadable: None,
         })))
     }
 
@@ -112,6 +115,10 @@ impl Bus for SimBus {
     fn panels(&self) -> Result<Vec<u16>> {
         let mut sim = self.0.borrow_mut();
         sim.advance(Duration::from_millis(1));
+        let running = (sim.now - sim.last_start).as_millis() as u64;
+        // Only while the image runs that was flashed again
+        let second = sim.flashed.len() == 2;
+        ensure!(!second || !sim.unreadable.is_some_and(|(a, b)| (a..b).contains(&running)), "cannot read");
         let mut panels = match sim.mode {
             Gone => vec![],
             Normal => vec![EXTREME_PRODUCT_ID],
@@ -343,6 +350,29 @@ fn restart_while_the_panel_is_watched() {
         assert!(error.contains(text), "{error}");
         assert_eq!(bus.flashed(), ["custom", "custom"]);
     }
+}
+
+#[test]
+fn time_in_which_the_bus_cannot_be_read_does_not_count() {
+    let good = || SimBus::new(&[GOOD_START, GOOD_START], CRASH_TO_UPDATE);
+    let bus = good().with(|s| s.unreadable = Some((60_000, 61_000)));
+    go(&bus, &[]).unwrap();
+    let sim = bus.0.borrow();
+    assert!(sim.now - sim.last_start >= seconds(61) + STEADY);
+    drop(sim);
+
+    let bus = good().with(|s| s.unreadable = Some((60_000, u64::MAX)));
+    assert!(error(&bus).contains("COULD NOT BE VERIFIED"));
+}
+
+#[test]
+fn commands_can_be_copied_with_any_path() {
+    assert_eq!(shell_word("/a/ALDR4-S7R7-0109.bin"), "/a/ALDR4-S7R7-0109.bin");
+    assert_eq!(shell_word("my files/it's $HOME.bin"), r"'my files/it'\''s $HOME.bin'");
+    assert_eq!(shell_word("-x.bin"), "./-x.bin");
+    let stock = Image { name: "a b.bin".into(), ..stock() };
+    assert!(repair(&stock).contains("x870e-lcd-flash 'a b.bin' --no-reboot"));
+    assert!(lost(&stock).contains("x870e-lcd-flash 'a b.bin' --catch"));
 }
 
 #[test]

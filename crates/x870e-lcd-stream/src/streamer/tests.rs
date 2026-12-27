@@ -303,6 +303,17 @@ fn errors_of_the_link_and_the_source_end_the_stream() {
     assert!(sent.is_empty());
 }
 
+#[test]
+fn a_source_that_cannot_start_gives_the_panel_back() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let clock = Box::new(FakeClock::new());
+    let transport = MockTransport { clock, transfer: ms(1), fail_after: None, log: log.clone() };
+    let play = || Err(anyhow::anyhow!("no ffmpeg"));
+    let result = start_playback_to(Box::new(transport), Mode::Jpeg, play, 0);
+    assert_eq!(result.err().unwrap().to_string(), "no ffmpeg");
+    assert_eq!(log.lock().unwrap().finished, 1);
+}
+
 /// The real decoder and clock with frames of full size, without a panel. Needs ffmpeg:
 /// `cargo test -- --ignored`.
 #[test]

@@ -55,6 +55,19 @@ impl OwnFile {
         Self::new(file_name(path), data, limits)
     }
 
+    /// Opens this computer's copy of the file in a slot. That of a picture is only for looking at
+    /// it: the panel cannot decode the way it is stored.
+    fn open_copy(path: &Path, kind: FileKind, limits: &Limits) -> Result<Self, String> {
+        match kind {
+            FileKind::Avi => Self::open(path, limits),
+            FileKind::Jpeg => {
+                let picture = image::open(path).map_err(|e| e.to_string())?.into_rgb8();
+                let data = encode_to_jpeg(&picture, 92).map_err(|e| e.to_string())?;
+                Self::new(file_name(path), data, limits)
+            }
+        }
+    }
+
     /// A moving pattern with a clock hand, for the demo mode
     pub fn made_up() -> Result<Self, String> {
         const FRAMES: u32 = 24;
@@ -97,8 +110,10 @@ pub struct OwnState {
     start: f64,
     length: f64,
     pub converting: bool,
-    /// Ends the conversion or the job that is running
-    pub cancel: Arc<AtomicBool>,
+    /// Ends the conversion
+    pub cancel_conversion: Arc<AtomicBool>,
+    /// Ends the job that the panel does
+    pub cancel_job: Arc<AtomicBool>,
 
     /// Number of the file that the panel has behind its monitor, as far as this window knows
     pub on_panel: Option<u32>,
@@ -126,7 +141,8 @@ impl OwnState {
             start: 0.0,
             length: 0.0,
             converting: false,
-            cancel: Arc::default(),
+            cancel_conversion: Arc::default(),
+            cancel_job: Arc::default(),
             on_panel: None,
             asked: false,
             info: None,
@@ -149,6 +165,11 @@ impl OwnState {
     /// Another panel or another firmware may be there.
     pub fn forget_panel(&mut self) {
         self.info = None;
+        self.asked = false;
+    }
+
+    /// What the panel has stored was changed elsewhere: the tab asks again.
+    pub fn ask_again(&mut self) {
         self.asked = false;
     }
 
@@ -231,8 +252,8 @@ impl App {
         let Some(input) = self.own.source.clone() else { return };
         self.own.converting = true;
         self.message = None;
-        self.own.cancel = Arc::default();
-        let (events, cancel) = (self.events.clone(), self.own.cancel.clone());
+        self.own.cancel_conversion = Arc::default();
+        let (events, cancel) = (self.events.clone(), self.own.cancel_conversion.clone());
         let seconds = |s: f64| Duration::try_from_secs_f64(s).unwrap_or_default();
         let options = Options {
             fit: self.own.fit,
@@ -254,16 +275,16 @@ impl App {
 
     fn animation_job(&mut self, text: &str, job: AnimationJob) {
         self.start_job(text.to_string());
-        self.own.cancel = Arc::default();
+        self.own.cancel_job = Arc::default();
         self.set_live(false);
-        self.send(Command::Animation(job, self.own.cancel.clone()));
+        self.send(Command::Animation(job, self.own.cancel_job.clone()));
     }
 
     pub fn upload_own(&mut self) {
         let Some(file) = &self.own.file else { return };
         let (title, data) = (file.title.clone(), file.data.clone());
-        let (slot, place) = (self.own.slot, self.place());
-        self.animation_job("Uploading...", AnimationJob::Upload { slot, title, data, place });
+        let (slot, place, file) = (self.own.slot, self.place(), self.own.number);
+        self.animation_job("Uploading...", AnimationJob::Upload { slot, title, data, place, file });
     }
 
     pub fn animations_tab(&mut self, ui: &mut Ui) {
@@ -443,7 +464,8 @@ impl App {
                 if button(ui, text, empty) {
                     let (place, save) = (self.place(), self.own.save && self.own.behind);
                     self.look_at(self.own_view());
-                    self.animation_job("Showing it...", AnimationJob::Show { slot, place, save });
+                    let file = self.own.number;
+                    self.animation_job("Showing it...", AnimationJob::Show { slot, place, save, file });
                 }
                 let none = info.state.choice.background.is_none().then_some("The monitor uses its built-in background");
                 if button(ui, "Built-in background", blocked.or(none)) {
@@ -494,8 +516,8 @@ impl App {
             _ => return,
         };
         let limits = self.own.limits();
-        self.events.run(move || match OwnFile::open(&path, &limits) {
-            Ok(file) => WindowEvent::Converted(Ok(file)),
+        self.events.run(move || match OwnFile::open_copy(&path, slot.kind, &limits) {
+            Ok(file) => WindowEvent::SlotLoaded(file),
             Err(_) => WindowEvent::Nothing(None),
         });
     }
@@ -590,6 +612,7 @@ mod tests {
             title: "a".into(),
             data: file.data.clone(),
             place: Place::Behind(x870e_lcd_core::HwLayout::Triple, 2),
+            file: 7,
         };
         send(upload(1), true);
         let error = until(&rx, |e| if let Event::JobFailed(e) = e { Some(e) } else { None });
@@ -604,7 +627,18 @@ mod tests {
         assert!(progress > 10);
         assert!(info.storage.is_filled(Slot::avi(2)) && !info.storage.is_filled(Slot::avi(1)));
         assert_eq!((info.state.load, info.state.choice.background), (LoadState::Ready, Some(Slot::avi(2))));
-        until(&rx, |e| if let Event::AnimationDone { shown, .. } = e { shown } else { None });
+        let shown = until(&rx, |e| if let Event::AnimationDone { shown, .. } = e { shown } else { None });
+        assert_eq!((shown.slot, shown.file), (Slot::avi(2), 7));
+    }
+
+    #[test]
+    fn the_copy_of_a_picture_can_be_sent_again() {
+        let path = std::env::temp_dir().join(format!("x870e-copy-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(720, 1280, image::Rgb([200, 40, 90])).save(&path).unwrap();
+        assert!(OwnFile::open(&path, &Limits::default()).is_err(), "not in the panel's form");
+        let file = OwnFile::open_copy(&path, FileKind::Jpeg, &Limits::default());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file.unwrap().info.kind, FileKind::Jpeg);
     }
 
     #[test]

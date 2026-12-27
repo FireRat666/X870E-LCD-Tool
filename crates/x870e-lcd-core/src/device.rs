@@ -502,7 +502,10 @@ mod tests {
 
     #[test]
     fn the_udev_rules_cover_all_panels() {
-        let rules = include_str!("../../../udev/99-x870e-lcd.rules");
+        // The number matters: systemd applies the uaccess tag in 73-seat-late.rules.
+        let rules = include_str!("../../../udev/70-x870e-lcd.rules");
+        let mut lines = rules.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
+        assert!(lines.all(|l| l.ends_with(r#"TAG+="uaccess""#) && !l.contains("MODE")), "no access for everybody");
         for pid in SUPPORTED_PRODUCT_IDS {
             for rule in [format!("ATTR{{idProduct}}==\"{pid:04x}\""), format!("ATTRS{{idProduct}}==\"{pid:04x}\"")] {
                 assert!(rules.contains(&rule), "{rule}");

@@ -44,12 +44,21 @@ pub enum Place {
     Behind(HwLayout, u8),
 }
 
+/// What the panel shows after a job
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    pub slot: Slot,
+    pub place: Place,
+    /// `OwnState::number` when the job was given: another file can be chosen since then.
+    pub file: u32,
+}
+
 /// The jobs of the tab for the user's own animations
 pub enum AnimationJob {
     /// Only ask what the panel can do and has
     Look,
-    Upload { slot: Slot, title: String, data: Arc<Vec<u8>>, place: Place },
-    Show { slot: Slot, place: Place, save: bool },
+    Upload { slot: Slot, title: String, data: Arc<Vec<u8>>, place: Place, file: u32 },
+    Show { slot: Slot, place: Place, save: bool, file: u32 },
     BuiltInBackground { save: bool },
     Power { running: Option<u8>, standby: Option<u8>, save: bool },
     Erase(Slot),
@@ -84,7 +93,7 @@ pub enum Event {
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
     /// A job of the animations is over. `shown`: what the panel shows now
-    AnimationDone { text: String, shown: Option<(Slot, Place)> },
+    AnimationDone { text: String, shown: Option<Shown> },
     /// A file dialog or a decoder thread of the window is done.
     Window(WindowEvent),
 }
@@ -93,15 +102,19 @@ pub enum WindowEvent {
     ImagePicked { path: std::path::PathBuf, slot: u8 },
     /// `shown` is a copy small enough for a texture.
     ImageLoaded { name: String, slot: u8, image: Arc<DynamicImage>, shown: egui::ColorImage },
-    CropPreview { image: egui::ColorImage, kilobytes: usize },
+    /// `of`: the picture of the window that asked for it
+    CropPreview { of: Arc<DynamicImage>, image: egui::ColorImage, kilobytes: usize },
     FirmwarePicked(std::path::PathBuf),
     PreloadPicked(std::path::PathBuf),
     MbManagerPicked(std::path::PathBuf),
     OwnPicked(std::path::PathBuf),
     OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
     Converted(Result<crate::animations::OwnFile, Option<String>>),
+    /// This computer's copy of the file in the chosen slot
+    SlotLoaded(crate::animations::OwnFile),
     Extracted(Result<x870e_lcd_assets::extract::Extracted, String>),
-    SkinLoaded { id: Option<String>, skin: Result<(Arc<Skin>, Vec<GalleryItem>), String> },
+    /// `number`: that of the request, so that a late answer to an old one can be told
+    SkinLoaded { number: u64, id: Option<String>, skin: Result<(Arc<Skin>, Vec<GalleryItem>), String> },
     /// A dialog was closed without a choice, or a file could not be read.
     Nothing(Option<String>),
 }
@@ -306,7 +319,7 @@ fn run_animation(
     Ok(())
 }
 
-type Done = Option<(String, Option<(Slot, Place)>)>;
+type Done = Option<(String, Option<Shown>)>;
 
 fn animation_job(
     panel: &mut Animations,
@@ -318,7 +331,7 @@ fn animation_job(
     let saved = |save: bool| if save { ", and saved" } else { "" };
     let done = match job {
         AnimationJob::Look => return Ok(None),
-        AnimationJob::Upload { slot, title, data, place } => {
+        AnimationJob::Upload { slot, title, data, place, file } => {
             panel.upload(slot, &data, step)?;
             if keep {
                 if let Err(e) = remember(slot, &title, &data) {
@@ -326,11 +339,11 @@ fn animation_job(
                 }
             }
             show_animation(panel, slot, place, false, step)?;
-            (format!("Stored in {slot} and on the panel."), Some((slot, place)))
+            (format!("Stored in {slot} and on the panel."), Some(Shown { slot, place, file }))
         }
-        AnimationJob::Show { slot, place, save } => {
+        AnimationJob::Show { slot, place, save, file } => {
             show_animation(panel, slot, place, save, step)?;
-            (format!("On the panel: {slot}{}.", saved(save)), Some((slot, place)))
+            (format!("On the panel: {slot}{}.", saved(save)), Some(Shown { slot, place, file }))
         }
         AnimationJob::BuiltInBackground { save } => {
             panel.clear_background(save)?;

@@ -11,9 +11,13 @@ static PACK_FONT: Mutex<Option<PackFont>> = Mutex::new(None);
 struct PackFont {
     font: BitmapFont,
     cap_height: u32,
-    /// The font at the sizes that were used, by scale.
-    sizes: HashMap<usize, BitmapFont>,
+    /// The font at the sizes that were used, by scale. `None`: it would be too large.
+    sizes: HashMap<usize, Option<BitmapFont>>,
 }
+
+/// Limits of a scaled font. A pack can have huge characters next to a tiny E.
+const MAX_SIDE: u64 = 2048;
+const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 
 fn pack_font() -> MutexGuard<'static, Option<PackFont>> {
     PACK_FONT.lock().unwrap_or_else(PoisonError::into_inner)
@@ -28,19 +32,23 @@ pub fn set_pack_font(font: Option<BitmapFont>) {
 }
 
 impl PackFont {
-    /// The font with capitals as high as those of the built-in font, 7 pixels.
-    fn at_scale(&mut self, scale: usize) -> &BitmapFont {
+    /// The font with capitals as high as those of the built-in font, 7 pixels. `None`: use that.
+    fn at_scale(&mut self, scale: usize) -> Option<&BitmapFont> {
         let (font, cap_height) = (&self.font, self.cap_height);
-        self.sizes.entry(scale).or_insert_with(|| font.scaled(7 * scale as u32, cap_height))
+        let make = || {
+            let (side, pixels) = font.scaled_size(7 * scale as u32, cap_height);
+            (side <= MAX_SIDE && pixels <= MAX_PIXELS).then(|| font.scaled(7 * scale as u32, cap_height))
+        };
+        self.sizes.entry(scale).or_insert_with(make).as_ref()
     }
 }
 
 /// Width of a text in pixels.
 pub fn text_width(text: &str, scale: usize) -> usize {
-    match pack_font().as_mut() {
+    match pack_font().as_mut().and_then(|font| font.at_scale(scale)) {
         Some(font) => {
             let codes: Vec<u32> = text.chars().map(u32::from).collect();
-            font.at_scale(scale).text_width(&codes).max(0) as usize
+            font.text_width(&codes).max(0) as usize
         }
         None => text.chars().count() * (FONT_WIDTH + 1) * scale,
     }
@@ -72,10 +80,10 @@ pub fn draw_text_bgra(
     color: [u8; 4], // [B, G, R, A]
     scale: usize,
 ) {
-    if let Some(font) = pack_font().as_mut() {
+    if let Some(font) = pack_font().as_mut().and_then(|font| font.at_scale(scale)) {
         let codes: Vec<u32> = text.chars().filter(|&c| c != '\n').map(u32::from).collect();
         let baseline = (y + 7 * scale) as i32;
-        font.at_scale(scale).layout(&codes, |pen, glyph| {
+        font.layout(&codes, |pen, glyph| {
             let (left, top) = (x as i32 + pen + glyph.left, baseline - glyph.top);
             for (i, &alpha) in glyph.coverage.iter().enumerate() {
                 let i = i as u32;
@@ -230,3 +238,21 @@ static BASIC_FONT: [[u8; 8]; 95] = [
     [0x30, 0x18, 0x18, 0x0c, 0x18, 0x18, 0x30, 0x00], // '}'
     [0x00, 0x36, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00], // '~'
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x870e_lcd_assets::Glyph;
+
+    #[test]
+    fn a_font_that_gets_too_large_is_not_scaled() {
+        let glyph = |side: u32| Glyph { width: side, height: side, coverage: vec![255; (side * side) as usize], ..Glyph::default() };
+        let mut font = BitmapFont::default();
+        font.glyphs.insert(u32::from('E'), glyph(2));
+        font.glyphs.insert(u32::from('W'), glyph(1000));
+        let mut pack = PackFont { font, cap_height: 2, sizes: HashMap::new() };
+        assert!(pack.at_scale(4).is_none());
+        pack.font.glyphs.insert(u32::from('W'), glyph(3));
+        assert!(pack.at_scale(2).is_some_and(|font| font.glyphs[&u32::from('W')].width == 21));
+    }
+}

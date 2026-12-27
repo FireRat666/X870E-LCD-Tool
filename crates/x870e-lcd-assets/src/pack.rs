@@ -218,7 +218,7 @@ impl AssetPack {
         }
         for name in self.manifest.animations.keys() {
             let error = match self.animation(name) {
-                Ok(Some(animation)) => animation.frame(0).err(),
+                Ok(Some(animation)) => (0..animation.len()).find_map(|i| animation.frame(i).err()),
                 Ok(None) => None,
                 Err(e) => Some(e),
             };

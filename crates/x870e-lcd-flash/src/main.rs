@@ -154,7 +154,12 @@ fn run(cli: &Cli, job: &Job, bus: &dyn Bus, console: &dyn Console, guard: &Guard
     reach_update_mode(cli, bus)?;
     match &job.stock {
         Some(stock) if job.guided => guided::first_flash(bus, console, guard, &job.image, stock),
-        _ => flash::write_firmware(bus, &job.image.data, guard, WRITTEN),
+        _ => {
+            flash::write_firmware(bus, &job.image.data, guard, WRITTEN)?;
+            // Ctrl-C had to wait for the end of the write
+            ensure!(!guard.stop_requested(), WRITTEN);
+            Ok(())
+        }
     }
 }
 
@@ -221,6 +226,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
     use confirm::tests::{image, MockConsole};
     use device::{EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID};
@@ -258,6 +265,22 @@ mod tests {
             go(options, Kind::Patched, &bus, &MockConsole::no_terminal()).unwrap();
             assert!(bus.sent() == sequence_before(&image.data, false));
         }
+    }
+
+    #[test]
+    fn ctrl_c_during_a_flash_is_reported_afterwards() {
+        let flash = |fail| {
+            let cli = cli(&["--board", "x870e-extreme"]);
+            let guard = Rc::new(Guard::new());
+            let bus = MockBus::update().with(|w| (w.interrupt, w.fail) = (Some((1, guard.clone())), fail));
+            let result = run(&cli, &job(&cli, Kind::Patched), &bus, &MockConsole::no_terminal(), &guard);
+            (bus, format!("{:#}", result.unwrap_err()))
+        };
+        let (bus, error) = flash(None);
+        assert_eq!(error, WRITTEN);
+        assert!(bus.sent() == sequence_before(&image(Kind::Patched).data, false), "the write is finished first");
+        let (_, error) = flash(Some(flash::tests::Fail::BulkError(2)));
+        assert!(error.contains("FLASHING FAILED"), "{error}");
     }
 
     #[test]

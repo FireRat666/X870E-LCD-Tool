@@ -3,6 +3,7 @@
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -11,7 +12,7 @@ use x870e_lcd_core::FRAME_RAW_SIZE;
 
 use crate::clock::Clock;
 use crate::media::{MediaConfig, Rotation, ScaleMode};
-use crate::playback::{FrameDecoder, FrameTime, Playback, Taken};
+use crate::playback::{FrameDecoder, FrameTime, Interrupt, Playback, Taken};
 
 /// Videos with more frames per second are decoded at this rate. The panel takes far fewer,
 /// and each raw frame has 3.7 MB.
@@ -99,7 +100,8 @@ struct FfmpegDecoder {
     path: PathBuf,
     config: MediaConfig,
     info: VideoInfo,
-    child: Child,
+    /// Shared with the interrupter, which only kills it. This decoder waits for its end.
+    child: Arc<Mutex<Option<Child>>>,
     output: ChildStdout,
     /// Position of the first frame of this ffmpeg. Goes on over the repetitions of a loop.
     start: Duration,
@@ -109,6 +111,7 @@ struct FfmpegDecoder {
 impl FfmpegDecoder {
     fn open(path: &Path, config: &MediaConfig, info: VideoInfo, start: Duration) -> Result<Self> {
         let (child, output) = Self::spawn(path, config, info, start)?;
+        let child = Arc::new(Mutex::new(Some(child)));
         Ok(Self { path: path.into(), config: config.clone(), info, child, output, start, frames: 0 })
     }
 
@@ -139,9 +142,17 @@ impl FfmpegDecoder {
     }
 
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Not locked while it waits, or the interrupter would wait too.
+        let child = lock(&self.child).take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+fn lock(child: &Mutex<Option<Child>>) -> MutexGuard<'_, Option<Child>> {
+    child.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Where in the file a position is. A loop plays the file again and again.
@@ -171,9 +182,20 @@ impl FrameDecoder for FfmpegDecoder {
 
     fn seek(&mut self, position: Duration) -> Result<bool> {
         self.kill();
-        (self.child, self.output) = Self::spawn(&self.path, &self.config, self.info, position)?;
-        (self.start, self.frames) = (position, 0);
+        let (child, output) = Self::spawn(&self.path, &self.config, self.info, position)?;
+        *lock(&self.child) = Some(child);
+        (self.output, self.start, self.frames) = (output, position, 0);
         Ok(true)
+    }
+
+    /// Without ffmpeg its pipe ends, and with that a read that waits for it.
+    fn interrupter(&self) -> Option<Interrupt> {
+        let child = self.child.clone();
+        Some(Box::new(move || {
+            if let Some(child) = lock(&child).as_mut() {
+                let _ = child.kill();
+            }
+        }))
     }
 }
 
@@ -319,6 +341,24 @@ mod tests {
         assert_eq!(file_position(s(25), Some(s(10)), true), s(5));
         assert_eq!(file_position(s(25), Some(s(10)), false), s(25));
         assert_eq!(file_position(s(25), None, true), s(25));
+    }
+
+    /// Needs ffmpeg: `cargo test -- --ignored`. ffmpeg waits for a pipe that nobody writes to.
+    #[test]
+    #[ignore]
+    fn an_ffmpeg_that_waits_is_ended_with_the_playback() {
+        let pipe = std::env::temp_dir().join(format!("x870e-lcd-stream-{}.fifo", std::process::id()));
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let info = VideoInfo { fps: 30.0, duration: None };
+        let decoder = FfmpegDecoder::open(&pipe, &MediaConfig::default(), info, Duration::ZERO).unwrap();
+        let child = decoder.child.clone();
+        let playback = Playback::start(decoder, FRAME_RAW_SIZE, &crate::clock::SystemClock::new());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(lock(&child).is_some());
+        drop(playback);
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::remove_file(pipe).unwrap();
+        assert!(lock(&child).is_none(), "ended and waited for");
     }
 
     /// Needs ffmpeg, so it is not part of the normal run: `cargo test -- --ignored`.

@@ -46,6 +46,8 @@ pub struct World {
     pub open_delay: Duration,
     /// The update mode cannot be opened
     pub update_locked: bool,
+    /// Ctrl-C at this block
+    pub interrupt: Option<(usize, Rc<Guard>)>,
 }
 
 #[derive(Clone, Default)]
@@ -206,6 +208,9 @@ impl Link for MockLink {
         let mut world = self.world.borrow_mut();
         let block = world.blocks;
         world.blocks += 1;
+        if let Some((_, guard)) = world.interrupt.as_ref().filter(|(at, _)| *at == block) {
+            guard.signal();
+        }
         world.sent.push(Sent::Bulk(data.to_vec()));
         let reply = match world.fail {
             Some(Fail::BulkError(i)) if i == block => bail!("pipe error"),

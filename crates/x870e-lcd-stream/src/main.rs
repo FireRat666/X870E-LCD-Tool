@@ -312,8 +312,7 @@ fn run_cli_video(path: &PathBuf, pacing_ms: u64, scale: &str, rotation: u32) -> 
     println!("Streaming video '{}' to ROG X870E LCD (pacing: {}ms)...", path.display(), pacing_ms);
     println!("Press Ctrl+C to stop.");
 
-    let playback = video::play_file(path, &config, &SystemClock::new())?;
-    wait_for_stream(streamer::start_stream(playback, pacing_ms, |_| {})?)
+    wait_for_stream(streamer::start_playback(|| video::play_file(path, &config, &SystemClock::new()), pacing_ms)?)
 }
 
 /// Streams a dynamic test pattern to the LCD panel via CLI.
@@ -401,7 +400,9 @@ fn run_cli_pipe(pacing_ms: u64, fps: Option<f64>) -> Result<()> {
         bail!("No input. Pipe raw 720x1280 BGRA frames into this command, for example from ffmpeg");
     }
     println!("Streaming raw 720x1280 BGRA frames from stdin (pacing: {pacing_ms}ms)...");
-    let pipe = RawPipe { input: io::stdin(), fps, frames: 0 };
-    let playback = Playback::start(pipe, FRAME_RAW_SIZE, &SystemClock::new());
-    wait_for_stream(streamer::start_stream(playback, pacing_ms, |_| {})?)
+    let play = || {
+        let pipe = RawPipe { input: io::stdin(), fps, frames: 0 };
+        Ok(Playback::start(pipe, FRAME_RAW_SIZE, &SystemClock::new()))
+    };
+    wait_for_stream(streamer::start_playback(play, pacing_ms)?)
 }

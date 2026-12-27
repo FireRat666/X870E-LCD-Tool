@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use image::RgbImage;
 
 use x870e_lcd_assets::{pack, packs_dir, roles, AssetPack, PackInfo, Skin};
+use x870e_lcd_core::animation::{FileKind, Slot};
 use x870e_lcd_core::{
     process_image, DisplayMode, FitMode, HwLayout, LcdModel, SensorMetric, SlotCatalog,
     TelemetrySnapshot,
@@ -20,7 +21,7 @@ use x870e_lcd_preview::{backlight_factor, Own, Screen};
 use crate::animations::OwnState;
 use crate::crop::CropWindow;
 use crate::style;
-use crate::worker::{self, Command, Event, Events, Place, PreviewRequest, PreviewResult, WindowEvent};
+use crate::worker::{self, Command, Event, Events, Place, PreviewRequest, PreviewResult, Shown, WindowEvent};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Tab {
@@ -209,6 +210,8 @@ pub struct App {
     pub pack: Option<String>,
     pub skin: Arc<Skin>,
     pub skin_loading: bool,
+    /// Counts the requests for a pack: only the answer to the last one is used.
+    skin_request: u64,
     /// All images of the selected pack
     pub gallery: Vec<GalleryImage>,
     pub firmware_path: Option<PathBuf>,
@@ -296,6 +299,7 @@ impl App {
             pack: None,
             skin: Arc::new(Skin::built_in()),
             skin_loading: false,
+            skin_request: 0,
             gallery: Vec::new(),
             firmware_path: None,
             preload_path: None,
@@ -492,6 +496,8 @@ impl App {
 
     fn load_pack(&mut self, id: Option<String>) {
         self.skin_loading = true;
+        self.skin_request += 1;
+        let number = self.skin_request;
         self.events.run(move || {
             let skin = match &id {
                 Some(id) => AssetPack::open(&packs_dir().join(id))
@@ -499,7 +505,7 @@ impl App {
                     .map_err(|e| format!("The pack \"{id}\" cannot be used: {e}")),
                 None => Ok((Arc::new(Skin::built_in()), Vec::new())),
             };
-            WindowEvent::SkinLoaded { id, skin }
+            WindowEvent::SkinLoaded { number, id, skin }
         });
     }
 
@@ -568,6 +574,7 @@ impl App {
                     self.progress = None;
                     self.reload_catalog(slot);
                     self.pictures.insert(slot, Some(picture));
+                    self.own.ask_again();
                     self.set_live(false);
                     self.look_at(View::Slot(slot));
                     self.on_panel = Some(View::Slot(slot));
@@ -577,6 +584,7 @@ impl App {
                     self.busy = false;
                     self.progress = None;
                     self.reload_catalog(slot);
+                    self.own.ask_again();
                     self.set_live(false);
                     self.look_at(View::Wallpaper(0));
                     self.on_panel = Some(View::Wallpaper(0));
@@ -590,9 +598,16 @@ impl App {
                         self.own.reload_names();
                         self.catalog = SlotCatalog::load();
                     }
+                    if let Some(Shown { slot: Slot { kind: FileKind::Jpeg, number }, .. }) = shown {
+                        self.reload_catalog(number);
+                    }
                     match shown {
-                        Some((_, Place::Behind(..))) => self.own.on_panel = Some(self.own.number),
-                        Some((_, Place::FullScreen)) => {}
+                        Some(Shown { place: Place::Behind(layout, _), file, .. }) => {
+                            self.own.on_panel = Some(file);
+                            // The monitor is shown anew and needs its values, as in `show`.
+                            self.send(Command::Telemetry(self.texts(layout)));
+                        }
+                        Some(Shown { place: Place::FullScreen, .. }) => {}
                         None => {
                             if let Some(Ok(info)) = &self.own.info {
                                 self.own.on_panel = self.own.on_panel.filter(|_| info.state.choice.background.is_some());
@@ -600,8 +615,8 @@ impl App {
                         }
                     }
                     self.on_panel = match shown {
-                        Some((_, Place::FullScreen)) => Some(View::Own(self.own.number)),
-                        Some((_, Place::Behind(layout, theme))) => Some(View::Monitor(layout, theme)),
+                        Some(Shown { place: Place::FullScreen, file, .. }) => Some(View::Own(file)),
+                        Some(Shown { place: Place::Behind(layout, theme), .. }) => Some(View::Monitor(layout, theme)),
                         None => self.on_panel,
                     };
                     self.say(text);
@@ -617,9 +632,9 @@ impl App {
             WindowEvent::ImageLoaded { name, slot, image, shown } => {
                 self.crop = Some(CropWindow::new(ctx, name, slot, image, shown, self.quality));
             }
-            WindowEvent::CropPreview { image, kilobytes } => {
+            WindowEvent::CropPreview { of, image, kilobytes } => {
                 if let Some(crop) = &mut self.crop {
-                    crop.set_preview(ctx, image, kilobytes);
+                    crop.set_preview(ctx, &of, image, kilobytes);
                 }
             }
             WindowEvent::FirmwarePicked(path) => self.firmware_path = Some(path),
@@ -627,6 +642,7 @@ impl App {
             WindowEvent::MbManagerPicked(path) => self.mb_manager_path = Some(path),
             WindowEvent::OwnPicked(path) => self.open_own(path),
             WindowEvent::OwnLoaded { path, file } => self.own_loaded(path, file),
+            WindowEvent::SlotLoaded(file) => self.use_own(file),
             WindowEvent::Converted(result) => {
                 (self.own.converting, self.own.loading) = (false, false);
                 if !self.busy {
@@ -654,7 +670,8 @@ impl App {
                     Err(error) => self.fail(error),
                 }
             }
-            WindowEvent::SkinLoaded { id, skin } => {
+            WindowEvent::SkinLoaded { number, .. } if number != self.skin_request => {}
+            WindowEvent::SkinLoaded { id, skin, .. } => {
                 self.skin_loading = false;
                 match skin {
                     Ok((skin, gallery)) => {
@@ -728,10 +745,13 @@ impl App {
                 if let Some(progress) = &self.progress {
                     ui.spinner();
                     ui.label(progress);
-                    if self.own.converting || self.busy && self.tab == Tab::Animations {
-                        if style::button(ui, "Cancel", None) {
-                            self.own.cancel.store(true, Ordering::Relaxed);
-                        }
+                    let job = self.busy && self.tab == Tab::Animations;
+                    let text = if job { "Cancel the conversion" } else { "Cancel" };
+                    if self.own.converting && style::button(ui, text, None) {
+                        self.own.cancel_conversion.store(true, Ordering::Relaxed);
+                    }
+                    if job && style::button(ui, "Cancel", None) {
+                        self.own.cancel_job.store(true, Ordering::Relaxed);
                     }
                 } else if let Some(message) = &self.message {
                     let text = RichText::new(&message.text).color(message.color);
@@ -844,7 +864,7 @@ impl App {
         };
         let elapsed = self.view_since.elapsed();
         if let Some(animation) = animation {
-            ctx.request_repaint_after(animation.frame_time.max(Duration::from_millis(16)));
+            ctx.request_repaint_after(animation.until_next(elapsed).max(Duration::from_millis(16)));
         }
         let pixels = ctx.pixels_per_point();
         let texts = match self.view {

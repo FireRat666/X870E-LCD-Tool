@@ -60,10 +60,7 @@ pub fn extract(
     let work = packs_dir.join(format!(".{id}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let written = write_pack(&work, &firmware, &videos).and_then(|manifest| {
-        if target.exists() {
-            std::fs::remove_dir_all(&target).map_err(|e| io(&target, e))?;
-        }
-        std::fs::rename(&work, &target).map_err(|e| io(&target, e))?;
+        publish(&work, &target, overwrite)?;
         Ok(manifest)
     });
     if written.is_err() {
@@ -77,6 +74,30 @@ pub fn extract(
         fonts: manifest.fonts.len(),
         animations: manifest.animations.len(),
     })
+}
+
+/// Moves the finished pack to its place. A pack that is there is kept until the new one
+/// has taken its place, and comes back if that fails.
+fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
+    // It can have appeared since the extraction began.
+    if !target.exists() {
+        // Fails if a pack appears just now: a directory with files is never replaced.
+        return std::fs::rename(work, target).map_err(|e| io(target, e));
+    }
+    if !overwrite {
+        return Err(AssetError::Pack(format!("{} already exists", target.display())));
+    }
+    AssetPack::open(target)?;
+    let old = work.with_extension("old");
+    std::fs::rename(target, &old).map_err(|e| io(target, e))?;
+    if let Err(e) = std::fs::rename(work, target) {
+        return Err(match std::fs::rename(&old, target) {
+            Ok(()) => io(target, e),
+            Err(_) => AssetError::Pack(format!("{}: {e}; the old pack is in {}", target.display(), old.display())),
+        });
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
 }
 
 fn io(path: &Path, source: std::io::Error) -> AssetError {
@@ -149,4 +170,32 @@ fn write_pack(dir: &Path, firmware: &Firmware, videos: &[(&str, &[u8])]) -> Resu
     }
     write(&dir.join(MANIFEST), &json(&manifest)?)?;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pack_is_replaced_only_when_asked_and_only_by_a_complete_one() {
+        let dir = std::env::temp_dir().join(format!("x870e-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = |path: &Path, name: &str| {
+            create_dir(path).unwrap();
+            write(&path.join(MANIFEST), &json(&Manifest::new(name)).unwrap()).unwrap();
+        };
+        let (work, target) = (dir.join(".p.1.tmp"), dir.join("p"));
+        let name = || AssetPack::open(&target).unwrap().manifest.name;
+        pack(&target, "old");
+        pack(&work, "new");
+        assert!(publish(&work, &target, false).is_err());
+        assert_eq!(name(), "old");
+        // the new pack cannot be moved: the old one comes back
+        assert!(publish(&dir.join(".missing.tmp"), &target, true).is_err());
+        assert_eq!(name(), "old");
+        publish(&work, &target, true).unwrap();
+        assert_eq!(name(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

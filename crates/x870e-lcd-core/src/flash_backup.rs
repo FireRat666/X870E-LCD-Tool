@@ -112,6 +112,42 @@ fn repository_of(path: &Path) -> Option<PathBuf> {
     parent.ancestors().find(|p| p.join(".git").exists()).map(Path::to_path_buf)
 }
 
+fn refuse_repository(target: &Path) -> Result<(), LcdError> {
+    match repository_of(target) {
+        None => Ok(()),
+        Some(repository) => Err(LcdError::Panel(format!(
+            "{} is in the git repository {}. The image belongs to ASUS and must not be published: choose another place",
+            target.display(),
+            repository.display()
+        ))),
+    }
+}
+
+/// Renames a file, but never replaces one: that is a single step, so none can appear in between.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (old, new) = (path(from)?, path(to)?);
+        // SAFETY: both are strings that end with 0 and live until the call returns.
+        let result = unsafe {
+            libc::renameat2(libc::AT_FDCWD, old.as_ptr(), libc::AT_FDCWD, new.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // Some file systems do not know the flag.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    // A link is not made either when the name is taken.
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
 /// What [`backup_preload`] reports
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -141,13 +177,7 @@ fn backup(
     if target.exists() {
         return Err(LcdError::Panel(format!("{} already exists", target.display())));
     }
-    if let Some(repository) = repository_of(target) {
-        return Err(LcdError::Panel(format!(
-            "{} is in the git repository {}. The image belongs to ASUS and must not be published: choose another place",
-            target.display(),
-            repository.display()
-        )));
-    }
+    refuse_repository(target)?;
 
     match ask(link, 0, 0)? {
         None => return Err(LcdError::Panel("no answer".into())),
@@ -170,6 +200,8 @@ fn backup(
     if let Some(directory) = target.parent() {
         std::fs::create_dir_all(directory)?;
     }
+    // Again: only now is it certain where a path with links or ".." leads.
+    refuse_repository(target)?;
     let mut name = target.as_os_str().to_owned();
     name.push(".part");
     let part = PathBuf::from(name);
@@ -214,8 +246,9 @@ fn backup(
     }
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&part, target)?;
-    Ok(())
+    rename_new(&part, target).map_err(|e| {
+        LcdError::Panel(format!("the copy is complete, but it stays in {}: {}: {e}", part.display(), target.display()))
+    })
 }
 
 /// Reads everything again. A block that differs is read a third time to decide.
@@ -468,6 +501,27 @@ mod tests {
         std::fs::create_dir_all(dir.0.join(".git")).unwrap();
         let error = run(&mut Panel::new(), &dir.file()).0.unwrap_err().to_string();
         assert!(error.contains("git repository"), "{error}");
+    }
+
+    #[test]
+    fn a_path_that_only_later_leads_into_a_repository_is_refused() {
+        let dir = Dir::new("dots");
+        std::fs::create_dir_all(dir.0.join("repo/.git")).unwrap();
+        let file = dir.0.join("new/../repo/preload.bin");
+        let error = run(&mut Panel::new(), &file).0.unwrap_err().to_string();
+        assert!(error.contains("git repository"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.0.join("repo")).unwrap().count(), 1, "nothing is written there");
+    }
+
+    #[test]
+    fn a_file_that_appears_during_the_copy_is_kept() {
+        let (dir, mut panel) = (Dir::new("appears"), Panel::new());
+        let file = dir.file();
+        let error = backup(&mut panel, &file, SIZE as u32, &mut |_| std::fs::write(&file, "mine").unwrap());
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("preload.bin.part"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert!(std::fs::read(dir.0.join("sub/preload.bin.part")).unwrap() == panel.flash);
     }
 
     #[test]

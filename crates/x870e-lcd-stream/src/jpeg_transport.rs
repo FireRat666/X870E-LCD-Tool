@@ -192,7 +192,9 @@ pub struct JpegTransport<L> {
     next_seq: u16,
     in_flight: VecDeque<InFlight>,
     newest: Newest,
-    newest_seq: u16,
+    /// Number of the newest picture. `None`: the panel did not take it, so an event of an earlier
+    /// frame says nothing about it.
+    newest_seq: Option<u16>,
     /// Number of the newest event. Those up to it are old or came twice.
     last_event: u16,
     /// When the panel last said something about its frames, or was asked in vain
@@ -240,7 +242,7 @@ impl<L: PanelLink> JpegTransport<L> {
             next_seq: 0,
             in_flight: VecDeque::new(),
             newest: Newest::Unknown,
-            newest_seq: 0,
+            newest_seq: None,
             last_event: 0,
             last_news: now,
             rate: Rate::new(now),
@@ -455,7 +457,7 @@ impl<L: PanelLink> JpegTransport<L> {
         }
         self.lost_events += lost as u64;
         self.rate.ended += lost as u32;
-        if self.newest == Newest::Unknown && ledger.has_ended(self.newest_seq) {
+        if self.newest == Newest::Unknown && self.newest_seq.is_some_and(|seq| ledger.has_ended(seq)) {
             // Perhaps it was shown, but sending it once more does no harm.
             self.newest = Newest::Lost;
         }
@@ -479,7 +481,7 @@ impl<L: PanelLink> JpegTransport<L> {
 
     fn on_end(&mut self, event: FrameEvent) -> Result<()> {
         self.rate.ended += 1;
-        let newest = event.seq == self.newest_seq;
+        let newest = self.newest_seq == Some(event.seq);
         match event.outcome {
             Outcome::Shown => {
                 self.shown += 1;
@@ -596,7 +598,7 @@ impl<L: PanelLink> JpegTransport<L> {
             self.rate.restart(self.clock.now());
         }
         self.in_flight.push_back(InFlight { seq, accepted: self.clock.now() });
-        self.newest_seq = seq;
+        self.newest_seq = Some(seq);
         self.newest = Newest::Unknown;
         let Some(link) = &mut self.link else { return Ok(false) };
         match link.write_bulk(&self.jpeg, DATA_TIMEOUT) {
@@ -656,7 +658,7 @@ impl<L: PanelLink> FrameTransport for JpegTransport<L> {
         if self.try_send(frame)? {
             return Ok(Delivery::Sent);
         }
-        self.newest = Newest::Lost;
+        (self.newest, self.newest_seq) = (Newest::Lost, None);
         Ok(Delivery::Skipped)
     }
 
@@ -696,6 +698,11 @@ impl<L: PanelLink> FrameTransport for JpegTransport<L> {
         Ok(self.newest == Newest::Lost)
     }
 
+    fn picture_pending(&mut self) -> Result<bool> {
+        self.poll()?;
+        Ok(self.newest == Newest::Unknown && self.newest_seq.is_some())
+    }
+
     fn status(&self) -> Option<String> {
         if self.link.is_none() {
             return Some("panel unplugged, waiting for it".into());
@@ -714,6 +721,12 @@ impl<L: PanelLink> FrameTransport for JpegTransport<L> {
         self.write(&packet_cancel());
         // Leave alone what another program shows.
         if let (Some(link), false) = (&mut self.link, self.screen_left) {
+            // No frame tells of a change after the last one, so ask. Before the first one the
+            // panel may still be on its way to the stream screen.
+            let own = protocol::packet_set_mode(DisplayMode::FrameStream)[2];
+            if !self.screen_pending && matches!(query_screen(link), Ok(Some(screen)) if screen != own) {
+                return;
+            }
             let _ = link.write_report(&protocol::packet_sync());
             let _ = link.write_report(&protocol::packet_set_mode(DisplayMode::DefaultWallpaper(0)));
         }

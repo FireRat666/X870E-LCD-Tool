@@ -228,20 +228,35 @@ fn wait_for_start(bus: &dyn Bus, stock: &Image) -> Result<()> {
     }
 }
 
+/// The command that flashes the stock file, ready to be copied into a shell.
+fn command(stock: &Image) -> String {
+    format!("x870e-lcd-flash {}", shell_word(&stock.name))
+}
+
+/// A path as one word for the shell, which is not taken for an option either.
+fn shell_word(path: &str) -> String {
+    let path = if path.starts_with('-') { format!("./{path}") } else { path.to_string() };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path;
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 fn repair(stock: &Image) -> String {
     format!(
-        "Leave the power on and flash the stock firmware:\n  x870e-lcd-flash {} --no-reboot",
-        stock.name
+        "Leave the power on and flash the stock firmware:\n  {} --no-reboot",
+        command(stock)
     )
 }
 
 fn lost(stock: &Image) -> String {
     format!(
         "The panel did not appear within {} minutes.\n\
-         LEAVE THE POWER ON and let the tool go on waiting for it:\n  x870e-lcd-flash {} --catch\n\
+         LEAVE THE POWER ON and let the tool go on waiting for it:\n  {} --catch\n\
          If that does not find it either, look at the README, section Emergency Recovery",
         LAST_CHANCE.as_secs() / 60,
-        stock.name
+        command(stock)
     )
 }
 
@@ -250,17 +265,27 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
     say!("\n=== Step 4 of 4: watching the panel for {} s ===", STEADY.as_secs());
     say!("Leave the PC and the panel alone for two minutes: no restart, no suspend, no other program.");
     let start = bus.now();
+    // Since when the panel was seen running without a gap: it can restart while nobody sees it.
+    let mut steady = None;
     loop {
-        let panel = look(bus)?;
-        if matches!(panel, Panel::Missing | Panel::Update) {
-            break;
+        match look(bus)? {
+            Panel::Missing | Panel::Update => break,
+            Panel::Normal => {
+                if bus.now() - *steady.get_or_insert(bus.now()) >= STEADY {
+                    return Ok(());
+                }
+            }
+            Panel::Unclear => {
+                if steady.take().is_some() {
+                    say!("The bus shows more than one panel, or cannot be read. The time starts again.");
+                }
+            }
         }
-        // The last look must have seen the panel itself
-        if bus.now() - start >= STEADY && panel == Panel::Normal {
-            return Ok(());
-        }
-        if bus.now() - start >= STEADY + seconds(10) {
-            bail!("The bus shows more than one panel, or cannot be read. Look with lsusb: 0b05:1c83 is good");
+        if bus.now() - start >= LAST_CHANCE {
+            bail!(
+                "THE TRIAL COULD NOT BE VERIFIED: the bus shows more than one panel, or cannot be read.\n\
+                 Look with lsusb: 0b05:1c83 is good"
+            );
         }
         bus.sleep(POLL);
     }
@@ -275,9 +300,8 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
         ),
         Seen::Normal | Seen::NoRestart => bail!(
             "The panel restarted during its trial, but started the same firmware again instead of the\n\
-             Update Mode. The panel runs now. Do not trust this image: flash the stock firmware:\n  \
-             x870e-lcd-flash {}",
-            stock.name
+             Update Mode. The panel runs now. Do not trust this image: flash the stock firmware:\n  {}",
+            command(stock)
         ),
         Seen::Nothing => bail!(lost(stock)),
     }
@@ -287,9 +311,8 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
 fn offer_stock(bus: &dyn Bus, console: &dyn Console, guard: &Guard, stock: &Image, reason: &str) -> Result<()> {
     if !wants_stock(console, &stock.name)? {
         bail!(
-            "{reason}. The custom firmware stays on the panel. To go back to stock later:\n  \
-             x870e-lcd-flash {}",
-            stock.name
+            "{reason}. The custom firmware stays on the panel. To go back to stock later:\n  {}",
+            command(stock)
         );
     }
     match look(bus)? {

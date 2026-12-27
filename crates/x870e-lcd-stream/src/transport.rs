@@ -29,6 +29,11 @@ pub trait FrameTransport: Send {
         Ok(false)
     }
 
+    /// Whether the panel has the last frame but has not said yet what became of it
+    fn picture_pending(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Numbers for the user. `None` if there are only those of the sender.
     fn status(&self) -> Option<String> {
         None

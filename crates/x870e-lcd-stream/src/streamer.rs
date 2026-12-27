@@ -28,6 +28,9 @@ const POLL: Duration = Duration::from_millis(5);
 const POLL_UNCHANGED: Duration = Duration::from_millis(50);
 /// An unchanged frame is sent again after this time, in case the panel lost it.
 const REFRESH: Duration = Duration::from_secs(30);
+/// Longest wait at the end of the source until the panel shows the last picture. Longer than
+/// it needs for its stream screen.
+const FLUSH: Duration = Duration::from_secs(4);
 /// The frame rate is the average over this time.
 const FPS_WINDOW: Duration = Duration::from_secs(4);
 
@@ -196,7 +199,12 @@ pub fn stream(
             None => false,
         };
         match taken {
-            Taken::End => break,
+            Taken::End => {
+                if last_sent.is_some() {
+                    flush(transport, clock, stats, &shown, &mut on_sent)?;
+                }
+                break;
+            }
             Taken::Nothing if refresh => {}
             Taken::Nothing => {
                 clock.sleep(POLL);
@@ -220,6 +228,32 @@ pub fn stream(
         transport.wait_ready(clock, stats.settle())?;
         if let Ok(mut panel) = stats.panel.lock() {
             *panel = transport.status();
+        }
+    }
+    Ok(())
+}
+
+/// Waits until the panel shows the last picture, and sends it again if it was lost.
+fn flush(
+    transport: &mut dyn FrameTransport,
+    clock: &dyn Clock,
+    stats: &StreamerStats,
+    picture: &[u8],
+    on_sent: &mut impl FnMut(&[u8]),
+) -> Result<()> {
+    let end = clock.now() + FLUSH;
+    while stats.is_running() && clock.now() < end {
+        if transport.picture_lost()? {
+            let start = clock.now();
+            if transport.send(picture)? == Delivery::Sent {
+                stats.sent(clock.now() - start);
+                on_sent(picture);
+            }
+            transport.wait_ready(clock, stats.settle())?;
+        } else if transport.picture_pending()? {
+            clock.sleep(POLL);
+        } else {
+            break;
         }
     }
     Ok(())
@@ -258,6 +292,28 @@ pub fn start_stream(
 ) -> Result<StreamerHandle> {
     let (transport, mode) = transport::open()?;
     Ok(start_stream_to(transport, mode, source, pacing_ms, on_sent))
+}
+
+/// Opens the panel, and only then starts a source that plays in real time: nothing of it is
+/// missed while the panel gets ready.
+pub fn start_playback(play: impl FnOnce() -> Result<Playback>, pacing_ms: u64) -> Result<StreamerHandle> {
+    let (transport, mode) = transport::open()?;
+    start_playback_to(transport, mode, play, pacing_ms)
+}
+
+fn start_playback_to(
+    mut transport: Box<dyn FrameTransport>,
+    mode: Mode,
+    play: impl FnOnce() -> Result<Playback>,
+    pacing_ms: u64,
+) -> Result<StreamerHandle> {
+    match play() {
+        Ok(playback) => Ok(start_stream_to(transport, mode, playback, pacing_ms, |_| {})),
+        Err(e) => {
+            transport.finish();
+            Err(e)
+        }
+    }
 }
 
 pub fn start_stream_to(

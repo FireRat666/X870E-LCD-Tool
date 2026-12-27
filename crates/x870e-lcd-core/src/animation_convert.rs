@@ -91,7 +91,7 @@ pub fn convert_video(input: &Path, output: &Path, options: &Options, progress: O
     if length.is_zero() {
         return Err(ConvertError::Ffmpeg("it ends before the chosen start".into()));
     }
-    let part = Part::next_to(output);
+    let part = Part::next_to(output)?;
     let mut plan = Plan::new(options, video.fps);
     for number in 1..=MAX_ATTEMPTS {
         let attempt = Attempt { number, fps: plan.fps, quality: plan.quality, percent: 0 };
@@ -130,10 +130,19 @@ pub fn convert_picture(input: &Path, output: &Path, fit: FitMode, limits: &Limit
 struct Part(PathBuf);
 
 impl Part {
-    fn next_to(output: &Path) -> Self {
-        let mut name = output.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{}.part", std::process::id()));
-        Self(output.with_file_name(name))
+    /// Creates the file. One that exists already is never used, as it is not ours to delete.
+    fn next_to(output: &Path) -> Result<Self, ConvertError> {
+        let mut number = 0;
+        loop {
+            let mut name = output.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".{}-{number}.part", std::process::id()));
+            let path = output.with_file_name(name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
+                Err(e) => return Err(ConvertError::Io(path, e)),
+            }
+        }
     }
 }
 
@@ -334,6 +343,20 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unfinished_file_is_always_a_new_one() {
+        let output = std::env::temp_dir().join(format!("x870e-part-{}.avi", std::process::id()));
+        let first = Part::next_to(&output).unwrap();
+        fs::write(&first.0, "the user's").unwrap();
+        let second = Part::next_to(&output).unwrap();
+        assert_ne!(first.0, second.0);
+        drop(second);
+        assert_eq!(fs::read(&first.0).unwrap(), b"the user's");
+        let path = first.0.clone();
+        drop(first);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn paths_are_single_arguments_and_never_options() {
