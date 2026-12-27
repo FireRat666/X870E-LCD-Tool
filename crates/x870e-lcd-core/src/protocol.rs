@@ -169,26 +169,7 @@ pub fn packet_set_mode(mode: DisplayMode) -> [u8; PACKET_LEN] {
     pkt
 }
 
-/// Packet for setting backlight brightness (0..=100%) and standby wallpaper state (Cmd 0x5c)
-///
-/// The panel writes these settings to its flash on every call.
-///
-/// `standby_wallpaper`: If true (0x14), shows built-in animation 0 on standby power when the
-/// system enters sleep, hibernate, or soft-off states. If false (0x00), turns off display.
-pub fn packet_set_brightness(level: u8, standby_wallpaper: bool) -> [u8; PACKET_LEN] {
-    let mut pkt = new_packet();
-    let val = level.min(100);
-    pkt[1] = 0x5c;
-    pkt[2] = 0x01;
-    pkt[5] = val;
-    pkt[9] = val;
-    pkt[10] = 0x14; // Screen while the PC runs: built-in animation (0), also after a restart
-    pkt[15] = val;
-    pkt[16] = if standby_wallpaper { 0x14 } else { 0x00 };
-    pkt
-}
-
-/// Sync / state query packet (Cmd 0xdc)
+/// Query of the display settings (Cmd 0xdc). ASUS's software sends it before other commands, too.
 pub fn packet_sync() -> [u8; PACKET_LEN] {
     let mut pkt = new_packet();
     pkt[1] = 0xdc;

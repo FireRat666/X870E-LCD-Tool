@@ -264,19 +264,15 @@ fn main() -> Result<()> {
         }
 
         Commands::Brightness { level, standby_wallpaper } => {
-            let dev = LcdDevice::open()?;
-            if let Some(standby) = standby_wallpaper {
-                dev.set_brightness_config(level, standby)?;
-                println!("✓ Backlight brightness set to {}% (Standby Wallpaper: {})", level, if standby { "ON" } else { "OFF" });
-            } else {
-                dev.set_brightness(level)?;
-                println!("✓ Backlight brightness set to {}%", level);
+            LcdDevice::open()?.set_display_options(Some(level), standby_wallpaper)?;
+            match standby_wallpaper {
+                Some(on) => println!("✓ Backlight brightness set to {level}% (Standby Wallpaper: {})", if on { "ON" } else { "OFF" }),
+                None => println!("✓ Backlight brightness set to {level}%"),
             }
         }
 
         Commands::StandbyWallpaper { enabled } => {
-            let dev = LcdDevice::open()?;
-            dev.set_brightness_config(30, enabled)?;
+            LcdDevice::open()?.set_display_options(None, Some(enabled))?;
             println!("✓ Sleep/Standby wallpaper configured to: {}", if enabled { "ENABLED" } else { "DISABLED" });
         }
 

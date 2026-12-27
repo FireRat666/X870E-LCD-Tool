@@ -10,7 +10,7 @@ use x870e_lcd_core::{HwLayout, SensorMetric, CUSTOM_SLOT_COUNT};
 use crate::app::{layout_name, App, GalleryImage, View};
 use crate::crop::scaling;
 use crate::style::{self, button, hint, note, primary_button, row, section};
-use crate::worker::{color_image, WindowEvent};
+use crate::worker::{color_image, Command, WindowEvent};
 
 const CARD: Vec2 = Vec2::new(90.0, 160.0);
 
@@ -56,10 +56,9 @@ impl App {
             let text = "Keep the screen on while the PC sleeps or is off";
             if ui.add_enabled(blocked.is_none(), egui::Checkbox::new(&mut standby, text)).changed() {
                 self.standby = standby;
-                self.send_brightness();
+                self.send(Command::DisplayOptions { brightness: None, standby: Some(standby) });
             }
-            hint(ui, "The panel then plays built-in animation 0 on standby power. It saves these settings, \
-                      and with them animation 0 as the first screen after a restart.");
+            hint(ui, "The panel then plays built-in animation 0 on standby power. It saves these settings.");
         });
 
         section(ui, "What the panel shows", |ui| {

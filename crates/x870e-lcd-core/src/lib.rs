@@ -7,6 +7,7 @@ pub mod animation_file;
 pub mod animation_model;
 pub mod protocol;
 pub mod device;
+pub mod display_options;
 pub mod flash_backup;
 pub mod hwmon;
 pub mod jpeg_stream;
@@ -14,6 +15,7 @@ pub mod image;
 pub mod catalog;
 
 pub use device::{check_feature, Feature, HidChannel, LcdDevice, LcdError};
+pub use display_options::DisplayOptions;
 pub use rusb::Error as UsbError;
 pub use protocol::{
     DisplayMode, HwLayout, LcdModel, CUSTOM_SLOT_COUNT, FRAME_BYTES_PER_PIXEL, FRAME_HEIGHT,

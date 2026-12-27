@@ -426,7 +426,7 @@ impl App {
 
     /// The panel stores the brightness in its flash each time, so call this once per change.
     pub fn send_brightness(&self) {
-        self.send(Command::Brightness { level: self.brightness, standby: self.standby });
+        self.send(Command::DisplayOptions { brightness: Some(self.brightness), standby: None });
     }
 
     /// Prepares a picture off the window's thread and uploads it.
@@ -548,6 +548,9 @@ impl App {
                     self.connection = Connection::Connected(model);
                     self.own.forget_panel();
                     self.model = Some(model);
+                }
+                Event::DisplayOptions(options) => {
+                    (self.brightness, self.standby) = (options.brightness(), options.standby());
                 }
                 Event::Disconnected(error) => {
                     self.connection = Connection::Disconnected(error);

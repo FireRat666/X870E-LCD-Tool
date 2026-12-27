@@ -15,8 +15,8 @@ use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_model::PanelModel;
 use x870e_lcd_core::jpeg_stream::PanelLink;
 use x870e_lcd_core::{
-    check_feature, encode_to_jpeg, DisplayMode, Feature, HardwareMonitor, HwLayout, LcdDevice, LcdError, LcdModel,
-    SlotCatalog, SlotEntry, TelemetrySnapshot,
+    check_feature, encode_to_jpeg, DisplayMode, DisplayOptions, Feature, HardwareMonitor, HwLayout, LcdDevice,
+    LcdError, LcdModel, SlotCatalog, SlotEntry, TelemetrySnapshot,
 };
 use x870e_lcd_preview::{render, Screen};
 
@@ -26,7 +26,8 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Connect,
-    Brightness { level: u8, standby: bool },
+    /// What is `None` stays as the panel has it.
+    DisplayOptions { brightness: Option<u8>, standby: Option<bool> },
     Mode(DisplayMode),
     Monitor { layout: HwLayout, theme: u8 },
     Telemetry(Vec<(String, String)>),
@@ -81,6 +82,8 @@ pub struct Upload {
 
 pub enum Event {
     Connected(LcdModel),
+    /// What the panel has saved
+    DisplayOptions(DisplayOptions),
     Disconnected(String),
     /// A command failed, but the panel is still there.
     Failed(String),
@@ -180,7 +183,7 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
                     events.send(Event::JobFailed(e.to_string()));
                 }
             }
-            Command::Brightness { .. }
+            Command::DisplayOptions { .. }
             | Command::Mode(_)
             | Command::Monitor { .. }
             | Command::Telemetry(_) => {}
@@ -194,10 +197,13 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
         if matches!(command, Command::Connect) {
             device = None; // close it first: it cannot be opened twice
             match LcdDevice::open() {
-                Ok(opened) => {
-                    let model = opened.model();
+                Ok(mut opened) => {
+                    events.send(Event::Connected(opened.model()));
+                    match opened.display_options() {
+                        Ok(options) => events.send(Event::DisplayOptions(options)),
+                        Err(e) => events.send(Event::Failed(explain(&e))),
+                    }
                     device = Some(opened);
-                    events.send(Event::Connected(model));
                 }
                 Err(e) => events.send(Event::Disconnected(explain(&e))),
             }
@@ -240,7 +246,7 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
             }
         }
         Command::Connect => Ok(()),
-        Command::Brightness { level, standby } => panel.set_brightness_config(level, standby),
+        Command::DisplayOptions { brightness, standby } => panel.set_display_options(brightness, standby),
         Command::Mode(mode) => panel.set_mode(mode),
         Command::Monitor { layout, theme } => panel.init_hw_monitor(layout, theme),
         Command::Telemetry(slots) => {

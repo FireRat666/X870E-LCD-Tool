@@ -5,6 +5,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, info};
 
+use crate::display_options::{self, DisplayOptions};
 use crate::jpeg_stream::{PanelLink, Report, ReportLink};
 use crate::protocol::{
     self, upload, DisplayMode, HwLayout, LcdModel, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_IN,
@@ -231,18 +232,16 @@ impl LcdDevice {
         Ok(())
     }
 
-    /// Sets backlight brightness (0-100%)
-    pub fn set_brightness(&self, level: u8) -> Result<(), LcdError> {
-        self.set_brightness_config(level, false)
+    /// The brightness and the other display settings that the panel has saved
+    pub fn display_options(&mut self) -> Result<DisplayOptions, LcdError> {
+        DisplayOptions::read(self)
     }
 
-    /// Sets backlight brightness and whether default wallpaper stays lit on standby power (Cmd 0x5c)
-    pub fn set_brightness_config(&self, level: u8, standby_wallpaper: bool) -> Result<(), LcdError> {
-        let clamped = level.min(100);
-        debug!("Setting brightness to {}% (standby wallpaper: {})", clamped, standby_wallpaper);
-        let pkt = protocol::packet_set_brightness(clamped, standby_wallpaper);
-        self.send_hid_packet(&pkt)?;
-        Ok(())
+    /// Sets the backlight brightness (0-100%), and whether the panel shows something while the PC
+    /// sleeps or is off. What is `None` stays. The panel writes this to its flash on every call.
+    pub fn set_display_options(&mut self, brightness: Option<u8>, standby: Option<bool>) -> Result<(), LcdError> {
+        debug!("Setting brightness to {brightness:?}, screen on standby: {standby:?}");
+        display_options::set_display_options(self, brightness, standby)
     }
 
     /// Configures hardware monitor layout and visual theme

@@ -195,6 +195,11 @@ The CLI binary is located at `target/release/x870e-lcd`.
 # Disable: Turn off LCD completely when PC sleeps
 ./target/release/x870e-lcd standby-wallpaper false
 ```
+This and `brightness` change only what you give; the panel keeps its other settings.
+
+The mainboard tells the panel when the PC starts or goes off. A panel that restarted by itself since then, for
+example after a flash, takes the PC for off. If nothing is set for standby its screen then stays dark until a
+program shows something, or until the PC is restarted.
 
 ### 5. Erase Custom Flash Memory
 ```bash
