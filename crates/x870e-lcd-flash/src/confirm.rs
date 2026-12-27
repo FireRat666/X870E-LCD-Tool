@@ -56,13 +56,12 @@ pub fn confirm(console: &dyn Console, image: &Image, board: Option<Extreme>, pla
              Nothing was sent. If it is a ROG Crosshair X870E Extreme, add --board x870e-extreme"
         );
         let answer = console.ask(&format!(
-            "\n{}\n\n\
+            "\n\
              Which motherboard is this?\n\
              This firmware is only for the ROG Crosshair X870E Extreme. On any other board, also on the\n\
              ROG Crosshair X870E Glacial, it can destroy the function of the panel. A panel in Update\n\
              Mode does not show which board it belongs to, so this tool cannot find out by itself.\n\n\
-             If this is a ROG Crosshair X870E Extreme, type {BOARD_WORD} to continue: ",
-            image.summary()
+             If this is a ROG Crosshair X870E Extreme, type {BOARD_WORD} to continue: "
         ))?;
         if !answer.trim().eq_ignore_ascii_case(BOARD_WORD) {
             bail!("Not confirmed, nothing was sent");
@@ -149,9 +148,9 @@ pub mod tests {
             let console = MockConsole::new(&[word]);
             confirm(&console, &image(Kind::Patched), None, "PLAN").unwrap();
             let shown = console.shown.borrow();
-            for text in ["some-file.bin", "ALDR4-S7R7-0109", "patched", "Glacial", "does not show which board"] {
-                assert!(shown.contains(text), "{text}");
-            }
+            assert!(shown.contains("Glacial") && shown.contains("does not show which board"));
+            // main has printed what the image is
+            assert!(!shown.contains("Version:"), "{shown}");
         }
         for word in ["", "\n", "y\n", "yes\n", "GLACIAL\n", "EXTREM\n", "NOT EXTREME\n"] {
             assert!(confirm(&MockConsole::new(&[word]), &image(Kind::Stock), None, "PLAN").is_err(), "{word:?}");
