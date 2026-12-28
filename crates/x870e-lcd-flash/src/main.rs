@@ -211,7 +211,7 @@ fn main() -> Result<()> {
     say!("{}", job.image.summary());
     if cli.dry_run {
         if job.image.kind.is_custom() {
-            say!("\n{}\n", job.plan());
+            say!("\n{CUSTOM_WARNING}\n\n{}\n", job.plan());
         }
         say!(
             "Dry run OK. Would flash {} x {BULK_CHUNK_SIZE}B bulk packets.",

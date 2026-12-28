@@ -63,19 +63,13 @@ pub struct Image {
 }
 
 impl Image {
-    /// What the user has to know before flashing.
     pub fn summary(&self) -> String {
-        let mut text = format!(
+        format!(
             "Image:   {}\nVersion: {}\nKind:    {}",
             self.name,
             self.version,
             self.kind.describe()
-        );
-        if self.kind.is_custom() {
-            text += "\n";
-            text += crate::CUSTOM_WARNING;
-        }
-        text
+        )
     }
 }
 
