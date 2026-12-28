@@ -102,8 +102,9 @@ pub enum Event {
     Erased { slot: u8 },
     JobFailed(String),
     PreloadCopied(std::path::PathBuf),
-    /// A job of the animations has put another file in this slot. It can still fail to show it.
-    SlotStored(Slot),
+    /// A job of the animations has put another file in this slot, or only removed the old one. It
+    /// can still fail.
+    SlotChanged(Slot),
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
     /// A job of the animations is over. `warning`: what went wrong on this computer.
@@ -358,11 +359,19 @@ fn run_animation(
         !cancel.load(Ordering::Relaxed)
     };
     let look = matches!(job, AnimationJob::Look);
+    let target = if let AnimationJob::Upload { slot, .. } = &job { Some(*slot) } else { None };
     let result = animation_job(&mut panel, job, &mut step, keep, events);
     // Also after an error: a failed upload changes what is stored.
     let info = panel.state().and_then(|state| Ok((state, panel.storage()?)));
     match info {
         Ok((state, storage)) => {
+            // An upload that failed can have removed the file that was there.
+            if let Some(slot) = target.filter(|slot| result.is_err() && !storage.is_filled(*slot)) {
+                if let Some(Err(e)) = keep.map(|keep| keep(slot, Change::Erased)) {
+                    tracing::warn!("The list on this computer cannot be saved: {e}");
+                }
+                events.send(Event::SlotChanged(slot));
+            }
             let info = AnimationInfo { capabilities: panel.capabilities, state, storage };
             events.send(Event::AnimationInfo(Ok(info)));
         }
@@ -415,7 +424,7 @@ fn animation_job(
         AnimationJob::Upload { slot, title, data, place, save, file } => {
             panel.upload(slot, &data, step)?;
             remember(slot, Change::Stored { title: &title, data: &data });
-            events.send(Event::SlotStored(slot));
+            events.send(Event::SlotChanged(slot));
             show_animation(panel, slot, place, save, step)?;
             (format!("Stored in {slot} and on the panel{}.", saved(save)), Some(Shown { slot, place, file }))
         }
@@ -459,7 +468,7 @@ fn show_animation(
 fn remember(slot: Slot, change: Change) -> std::io::Result<()> {
     match (slot.kind, change) {
         (FileKind::Avi, Change::Erased) => AnimationCatalog::load().remove(slot.number),
-        (FileKind::Jpeg, Change::Erased) => Ok(()),
+        (FileKind::Jpeg, Change::Erased) => SlotCatalog::load().remove_slot(slot.number).map(|_| ()),
         (FileKind::Avi, Change::Stored { title, data }) => AnimationCatalog::load().add(slot.number, title, data),
         (FileKind::Jpeg, Change::Stored { title, data }) => {
             let picture = image::load_from_memory(data).map_err(std::io::Error::other)?;
@@ -671,8 +680,27 @@ mod tests {
         assert_eq!(model.saved, None);
         // The slot has the new file all the same
         let events: Vec<_> = rx.try_iter().collect();
-        assert!(events.iter().any(|e| matches!(e, Event::SlotStored(slot) if *slot == Slot::avi(2))));
+        assert!(events.iter().any(|e| matches!(e, Event::SlotChanged(slot) if *slot == Slot::avi(2))));
         assert!(!events.iter().any(|e| matches!(e, Event::AnimationDone { .. })));
+    }
+
+    #[test]
+    fn a_failed_upload_forgets_the_old_file_only_if_it_is_gone() {
+        for (fails_at_once, gone) in [(true, false), (false, true)] {
+            let mut model = PanelModel::new(|m| {
+                m.total = movie().len() / 2;
+                m.open_result = fails_at_once.then_some(4);
+            });
+            *model.file(Slot::avi(2)) = Some(vec![1; 1000]);
+            let (events, rx) = Events::new(&egui::Context::default());
+            let place = Place::FullScreen;
+            let upload = AnimationJob::Upload {
+                slot: Slot::avi(2), title: "a".into(), data: movie(), place, save: false, file: 7,
+            };
+            run_animation(LcdModel::Extreme, &mut model, upload, &AtomicBool::new(false), &events, None).unwrap_err();
+            let changed = rx.try_iter().any(|e| matches!(e, Event::SlotChanged(slot) if slot == Slot::avi(2)));
+            assert_eq!((changed, model.file(Slot::avi(2)).is_none()), (gone, gone));
+        }
     }
 
     #[test]

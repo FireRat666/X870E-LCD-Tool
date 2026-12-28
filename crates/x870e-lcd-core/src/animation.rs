@@ -412,8 +412,9 @@ fn wait_event(link: &mut dyn ReportLink, seconds: u32, fits: impl Fn(&Report) ->
 pub struct Animations<'a> {
     link: &'a mut dyn PanelLink,
     pub capabilities: Capabilities,
-    /// The last uploaded file and `loads` from before, until it was shown
-    uploaded: Option<(Slot, u8)>,
+    /// The slot whose file was changed or erased last and `loads` from before, until it was
+    /// shown: what the panel has in its memory is not that file.
+    changed: Option<(Slot, u8)>,
 }
 
 impl<'a> Animations<'a> {
@@ -440,7 +441,7 @@ impl<'a> Animations<'a> {
         if capabilities.version != VERSION || size != (PANEL_WIDTH, PANEL_HEIGHT) {
             return Err(AnimationError::Version(capabilities.version));
         }
-        Ok(Self { link, capabilities, uploaded: None })
+        Ok(Self { link, capabilities, changed: None })
     }
 
     /// Nothing can be played if the memory did not pass its check.
@@ -514,13 +515,13 @@ impl<'a> Animations<'a> {
             // Perhaps it is open, and then the old file is gone.
             Err(e) => Err(e),
         };
+        self.changed = Some((slot, loads));
         let closed = self.file_operation(FILE_CLOSE, "close");
         if let Err(e) = sent.and(closed) {
             // Best effort: the error that came first is the interesting one.
             let _ = self.file_operation(FILE_DELETE, "delete");
             return Err(e);
         }
-        self.uploaded = Some((slot, loads));
         Ok(info)
     }
 
@@ -551,8 +552,14 @@ impl<'a> Animations<'a> {
 
     pub fn erase(&mut self, slot: Slot) -> Result<()> {
         check_slot(slot.number)?;
+        let loads = self.state()?.loads;
         command(self.link, &packet_select(slot), "select the slot")?;
-        self.file_operation(FILE_DELETE, "delete")
+        let deleted = self.file_operation(FILE_DELETE, "delete");
+        // Not if the panel says no: then the file is as it was.
+        if !matches!(deleted, Err(AnimationError::Storage { .. })) {
+            self.changed = Some((slot, loads));
+        }
+        deleted
     }
 
     /// Shows an uploaded animation full screen and waits until it plays.
@@ -577,8 +584,9 @@ impl<'a> Animations<'a> {
         check_slot(slot.number)?;
         self.check_possible()?;
         let State { choice: Choice { background: before, .. }, loads, .. } = self.state()?;
-        command(self.link, &packet_background(Some(slot), false), "use this background")?;
-        let shown = command(self.link, &packet_hw_layout(layout, theme), "set the monitor's layout")
+        // Also the first command can have worked although its answer is missing.
+        let shown = command(self.link, &packet_background(Some(slot), false), "use this background")
+            .and_then(|_| command(self.link, &packet_hw_layout(layout, theme), "set the monitor's layout"))
             .and_then(|_| command(self.link, &packet_set_mode(DisplayMode::HardwareMonitor), "show the monitor"))
             .and_then(|_| self.wait_ready(slot, loads, step));
         if shown.is_err() {
@@ -616,8 +624,8 @@ impl<'a> Animations<'a> {
     /// Follows the state until the file is ready or refused. `loads` is from before the command.
     fn wait_ready(&mut self, slot: Slot, loads: u8, step: OnStep) -> Result<State> {
         // The panel may have loaded an uploaded file by itself before the command.
-        let uploaded = self.uploaded.filter(|(file, _)| *file == slot);
-        let before = uploaded.map_or(loads, |(_, loads)| loads);
+        let changed = self.changed.filter(|(file, _)| *file == slot);
+        let before = changed.map_or(loads, |(_, loads)| loads);
         let mut last = None;
         let mut same = 0;
         let mut looks = 0;
@@ -629,11 +637,11 @@ impl<'a> Animations<'a> {
             // Without a counter only the time tells.
             let current = state.slot == slot && (began || (state.loads == 0 && settled));
             // A file that is still in the panel's memory is not loaded again, unless it is new.
-            let kept = state.slot == slot && settled && uploaded.is_none();
+            let kept = state.slot == slot && settled && changed.is_none();
             if current || kept {
                 match state.load {
                     LoadState::Ready => {
-                        self.uploaded = self.uploaded.filter(|(file, _)| *file != slot);
+                        self.changed = self.changed.filter(|(file, _)| *file != slot);
                         return Ok(state);
                     }
                     // The panel tries again by itself when the storage is free.

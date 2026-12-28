@@ -52,6 +52,10 @@ fn main() -> Result<()> {
     if (screenshots.is_some() || glacial) && !demo {
         bail!("--screenshots and --glacial work with --demo only");
     }
+    if let Some(dir) = &screenshots {
+        std::fs::create_dir_all::<&std::path::PathBuf>(dir)
+            .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", dir.display()))?;
+    }
     let demo = demo.then_some(if glacial { LcdModel::Glacial } else { LcdModel::Extreme });
 
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "desktop".to_string());

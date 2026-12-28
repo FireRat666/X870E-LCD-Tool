@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::font::FontFile;
 use crate::roles::FontRole;
-use crate::{decode_image, read_limited, Animation, AssetError, BitmapFont, Result};
+use crate::animation::{file_id, FileId};
+use crate::{decode_image, open_file, read_limited, read_open, Animation, AssetError, BitmapFont, Result};
 
 pub const MANIFEST: &str = "pack.json";
 pub const FORMAT: &str = "x870e-lcd-assets";
@@ -84,6 +85,8 @@ impl Manifest {
 #[derive(Debug, Clone)]
 pub struct AssetPack {
     root: PathBuf,
+    /// The directory that the manifest is from
+    id: FileId,
     pub manifest: Manifest,
 }
 
@@ -91,6 +94,7 @@ impl AssetPack {
     pub fn open(dir: &Path) -> Result<Self> {
         let io = |source| AssetError::Io { path: dir.to_path_buf(), source };
         let root = dir.canonicalize().map_err(io)?;
+        let id = file_id(&root.metadata().map_err(io)?);
         let data = read_limited(&root.join(MANIFEST), MAX_MANIFEST)?;
         let bad = |text: String| Err(AssetError::Manifest(text));
 
@@ -114,7 +118,8 @@ impl AssetPack {
         if count > MAX_ENTRIES {
             return bad(format!("{count} entries, the limit is {MAX_ENTRIES}"));
         }
-        let pack = Self { root, manifest };
+        let pack = Self { root, id, manifest };
+        pack.check_same()?;
         for path in pack.paths() {
             check_relative(path)?;
         }
@@ -153,9 +158,50 @@ impl AssetPack {
         Ok(path)
     }
 
+    /// An error if another pack has taken this one's place: its files do not belong to the manifest.
+    fn check_same(&self) -> Result<()> {
+        match self.root.metadata() {
+            Ok(meta) if file_id(&meta) == self.id => Ok(()),
+            _ => Err(AssetError::Pack("the pack was replaced or removed: load it again".into())),
+        }
+    }
+
+    /// Whether what was opened is of this pack. The path can have changed since it was checked.
+    fn check_opened(&self, file: &std::fs::File, relative: &str) -> Result<()> {
+        self.check_same()?;
+        match opened_path(file).map(std::fs::read_link) {
+            Some(Ok(path)) if !path.starts_with(&self.root) => Err(AssetError::UnsafePath(relative.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    fn read(&self, relative: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = self.path(relative)?;
+        let file = open_file(&path)?;
+        self.check_opened(&file, relative)?;
+        read_open(file, &path, limit)
+    }
+
+    fn frames(&self, relative: &str, fps: f32) -> Result<Animation> {
+        let path = self.path(relative)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK);
+            let dir = options.open(&path).map_err(|source| AssetError::Io { path: path.clone(), source })?;
+            self.check_opened(&dir, relative)?;
+            if let Some(listing) = opened_path(&dir).filter(|p| p.is_dir()) {
+                return Animation::from_listing(&listing, &path, fps);
+            }
+        }
+        self.check_same()?;
+        Animation::from_dir(&path, fps)
+    }
+
     pub fn image(&self, name: &str) -> Result<Option<RgbaImage>> {
         let Some(file) = self.manifest.images.get(name) else { return Ok(None) };
-        let data = read_limited(&self.path(file)?, MAX_IMAGE)?;
+        let data = self.read(file, MAX_IMAGE)?;
         Ok(Some(decode_image(&data)?.to_rgba8()))
     }
 
@@ -164,17 +210,17 @@ impl AssetPack {
             None => Ok(None),
             Some(FontEntry::Bitmap { file }) => self.bitmap_font(file).map(Some),
             Some(FontEntry::Outline { file }) => {
-                let data = read_limited(&self.path(file)?, MAX_FONT)?;
+                let data = self.read(file, MAX_FONT)?;
                 BitmapFont::from_outline(&data, role, false).map(Some)
             }
         }
     }
 
     fn bitmap_font(&self, file: &str) -> Result<BitmapFont> {
-        let data = read_limited(&self.path(file)?, MAX_FONT)?;
+        let data = self.read(file, MAX_FONT)?;
         let font: FontFile =
             serde_json::from_slice(&data).map_err(|e| AssetError::Font(e.to_string()))?;
-        let atlas = decode_image(&read_limited(&self.path(&font.atlas)?, MAX_IMAGE)?)?;
+        let atlas = decode_image(&self.read(&font.atlas, MAX_IMAGE)?)?;
         BitmapFont::from_file(&font, &atlas)
     }
 
@@ -182,12 +228,12 @@ impl AssetPack {
         Ok(Some(match self.manifest.animations.get(name) {
             None => return Ok(None),
             Some(AnimationEntry::Avi { file }) => {
-                Animation::from_avi(read_limited(&self.path(file)?, MAX_ANIMATION)?)?
+                Animation::from_avi(self.read(file, MAX_ANIMATION)?)?
             }
             Some(AnimationEntry::Gif { file }) => {
-                Animation::from_gif(&read_limited(&self.path(file)?, MAX_ANIMATION)?)?
+                Animation::from_gif(&self.read(file, MAX_ANIMATION)?)?
             }
-            Some(AnimationEntry::Frames { dir, fps }) => Animation::from_dir(&self.path(dir)?, *fps)?,
+            Some(AnimationEntry::Frames { dir, fps }) => self.frames(dir, *fps)?,
         }))
     }
 
@@ -226,6 +272,18 @@ impl AssetPack {
         }
         problems
     }
+}
+
+/// A path that leads to the open file, whatever has happened to its name
+#[cfg(target_os = "linux")]
+fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    Some(format!("/proc/self/fd/{}", file.as_raw_fd()).into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn opened_path(_: &std::fs::File) -> Option<PathBuf> {
+    None
 }
 
 /// Accepts only plain relative paths: no root, no "..", no drive or backslash.
@@ -348,4 +406,49 @@ pub fn list_packs(dir: &Path) -> Vec<PackInfo> {
         .collect();
     packs.sort_by(|a, b| a.id.cmp(&b.id));
     packs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_files_of_the_same_pack_are_read() {
+        let base = std::env::temp_dir().join(format!("x870e-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let make = |name: &str, level: u8| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join("frames")).unwrap();
+            let picture = image::RgbImage::from_pixel(4, 4, image::Rgb([level; 3]));
+            picture.save(dir.join("a.png")).unwrap();
+            picture.save(dir.join("frames/0.png")).unwrap();
+            let manifest = r#"{"format": "x870e-lcd-assets", "version": 1, "name": "t",
+                "images": {"a": "a.png", "link": "link.png", "pipe": "pipe.png"},
+                "animations": {"f": {"type": "frames", "dir": "frames", "fps": 10}}}"#;
+            std::fs::write(dir.join(MANIFEST), manifest).unwrap();
+            dir
+        };
+        let (dir, other) = (make("p", 10), make("other", 200));
+        // A link inside of the pack is fine, also an absolute one.
+        std::os::unix::fs::symlink(dir.join("a.png"), dir.join("link.png")).unwrap();
+        let pipe = std::ffi::CString::new(dir.join("pipe.png").to_str().unwrap()).unwrap();
+        // SAFETY: the string ends with 0 and lives until the call returns.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let pack = AssetPack::open(&dir).unwrap();
+        assert!(pack.image("a").unwrap().is_some() && pack.image("link").unwrap().is_some());
+        assert_eq!(pack.animation("f").unwrap().unwrap().frame(0).unwrap().get_pixel(0, 0)[0], 10);
+        // Does not wait for the other end
+        assert!(pack.image("pipe").unwrap_err().to_string().contains("not a regular file"));
+        // The path led out of the pack after it was checked
+        let outside = open_file(&other.join("a.png")).unwrap();
+        assert!(matches!(pack.check_opened(&outside, "a.png"), Err(AssetError::UnsafePath(_))));
+
+        std::fs::rename(&dir, base.join("before")).unwrap();
+        std::fs::rename(&other, &dir).unwrap();
+        assert!(pack.image("a").unwrap_err().to_string().contains("replaced"));
+        assert!(pack.animation("f").unwrap_err().to_string().contains("replaced"));
+        assert!(AssetPack::open(&dir).unwrap().image("a").is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

@@ -179,6 +179,8 @@ pub struct App {
     pub metrics: [SensorMetric; 5],
     pub sensors: TelemetrySnapshot,
     pub live: bool,
+    /// What the panel's monitor got last
+    sent_texts: Vec<(String, String)>,
     live_flag: Arc<AtomicBool>,
 
     pub wallpaper: u8,
@@ -277,6 +279,7 @@ impl App {
             ],
             sensors: TelemetrySnapshot::default(),
             live: false,
+            sent_texts: Vec::new(),
             live_flag,
             wallpaper: 0,
             animation: 0,
@@ -374,6 +377,11 @@ impl App {
         slot_texts(&self.metrics[..layout.slot_count()], &self.sensors, self.warning_limit())
     }
 
+    fn send_texts(&mut self, layout: HwLayout) {
+        self.sent_texts = self.texts(layout);
+        self.send(Command::Telemetry(self.sent_texts.clone()));
+    }
+
     pub fn is_overheated(&self) -> bool {
         overheat(&self.sensors, self.warning_limit()).is_some()
     }
@@ -398,7 +406,7 @@ impl App {
         match view {
             View::Monitor(layout, theme) => {
                 self.send(Command::Monitor { layout, theme });
-                self.send(Command::Telemetry(self.texts(layout)));
+                self.send_texts(layout);
             }
             View::Wallpaper(n) => self.send(Command::Mode(DisplayMode::DefaultWallpaper(n))),
             View::Animation(n) => self.send(Command::Mode(DisplayMode::Animation(n))),
@@ -567,7 +575,7 @@ impl App {
                     if let (true, None, Some(View::Monitor(layout, _))) =
                         (self.live, self.blocked(), self.on_panel)
                     {
-                        self.send(Command::Telemetry(self.texts(layout)));
+                        self.send_texts(layout);
                     }
                 }
                 Event::Progress(text) => self.progress = Some(text),
@@ -605,7 +613,7 @@ impl App {
                     self.on_panel = Some(View::Wallpaper(0));
                     self.say(format!("Slot {slot} is empty. The panel shows factory wallpaper 0."));
                 }
-                Event::SlotStored(slot) => {
+                Event::SlotChanged(slot) => {
                     self.own.slot_changed(slot);
                     if slot.kind == FileKind::Jpeg {
                         self.reload_catalog(slot.number);
@@ -632,7 +640,7 @@ impl App {
                         Some(Shown { place: Place::Behind(layout, _), file, .. }) => {
                             self.own.on_panel = Some(file);
                             // The monitor is shown anew and needs its values, as in `show`.
-                            self.send(Command::Telemetry(self.texts(layout)));
+                            self.send_texts(layout);
                         }
                         Some(Shown { place: Place::FullScreen, .. }) => {}
                         None => {
@@ -839,11 +847,18 @@ impl App {
             });
     }
 
+    /// Whether the preview has other values than the panel. Live updates soon make them equal.
+    fn texts_are_old(&self) -> bool {
+        matches!(self.view, View::Monitor(layout, _) if !self.live && self.texts(layout) != self.sent_texts)
+    }
+
     fn preview_text(&self, ui: &mut egui::Ui) {
         ui.label(RichText::new(self.view.name()).strong());
         let other_background = matches!(self.view, View::Monitor(..)) && self.own.background_differs();
         if self.on_panel == Some(self.view) && other_background {
             style::note(ui, "On the panel, but with another background: see Your Animations", style::AMBER);
+        } else if self.on_panel == Some(self.view) && self.texts_are_old() {
+            style::note(ui, "On the panel, but with older values: the live updates are off", style::AMBER);
         } else if self.on_panel == Some(self.view) {
             let text = if self.live { "On the panel, updated live" } else { "On the panel" };
             style::note(ui, text, style::GREEN);

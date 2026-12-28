@@ -168,6 +168,19 @@ fn the_last_frame_is_shown_and_then_the_stream_ends() {
 }
 
 #[test]
+fn the_last_frame_has_its_full_time() {
+    let panel = Panel::slow();
+    let video = panel.video(2, 3, Duration::ZERO, true);
+    let mut frame = vec![0; FRAME];
+    // The frames are due after 0, 500 and 1000 ms.
+    panel.clock.sleep(ms(1400));
+    assert_eq!(video.take(&mut frame).unwrap(), Taken::Frame);
+    assert_eq!((number(&frame), video.take(&mut frame).unwrap()), (2, Taken::Nothing));
+    panel.clock.sleep(ms(200));
+    assert_eq!(video.take(&mut frame).unwrap(), Taken::End);
+}
+
+#[test]
 fn seek_pause_and_restart_after_the_end() {
     let panel = Panel::slow();
     let video = panel.video(10, 50, Duration::ZERO, true);

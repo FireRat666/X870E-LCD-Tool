@@ -1,5 +1,6 @@
 //! The tab for the user's own animations, which need the custom firmware.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use x870e_lcd_assets::Animation;
 use x870e_lcd_core::animation::{FileKind, LoadState, Slot};
 use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_convert::{convert_picture, convert_video, ConvertError, Options};
-use x870e_lcd_core::animation_file::{build_avi, check, megabytes, FileInfo, Limits};
+use x870e_lcd_core::animation_file::{build_avi, check, megabytes, FileError, FileInfo, Limits};
 use x870e_lcd_core::{config_dir, encode_to_jpeg, FitMode, CUSTOM_SLOT_COUNT};
 use x870e_lcd_preview::Own;
 
@@ -51,7 +52,19 @@ impl OwnFile {
     }
 
     fn open(path: &Path, limits: &Limits) -> Result<Self, String> {
-        let data = std::fs::read(path).map_err(|e| format!("it cannot be read: {e}"))?;
+        let unreadable = |e: std::io::Error| format!("it cannot be read: {e}");
+        let file = std::fs::File::open(path).map_err(unreadable)?;
+        let size = file.metadata().map_err(unreadable)?.len() as usize;
+        // No more than what tells that it is too big: the source of a conversion can be huge.
+        let mut data = Vec::new();
+        file.take(limits.max_file as u64 + 1).read_to_end(&mut data).map_err(unreadable)?;
+        if data.len() > limits.max_file {
+            let error = match check(&data, limits) {
+                Err(FileError::Unknown) => FileError::Unknown,
+                _ => FileError::TooBig { size: size.max(data.len()), limit: limits.max_file },
+            };
+            return Err(error.to_string());
+        }
         Self::new(file_name(path), data, limits)
     }
 
@@ -686,5 +699,19 @@ mod tests {
         assert!(error.contains("Glacial"), "{error}");
         commands.send(Command::Animation(AnimationJob::Power { running: Some(1), standby: None, save: true, file: 1 }, Arc::default())).unwrap();
         until(&rx, |e| if let Event::JobFailed(e) = e { Some(e) } else { None });
+    }
+
+    #[test]
+    fn a_file_that_is_too_big_is_not_read_to_its_end() {
+        let path = std::env::temp_dir().join(format!("x870e-big-{}", std::process::id()));
+        let limits = Limits::default();
+        for (start, problem) in [(&b"RIFF"[..], "takes at most"), (b"\0\0\0\x20ftyp", "neither")] {
+            std::fs::write(&path, start).unwrap();
+            // Without contents on the disk
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 40).unwrap();
+            let error = OwnFile::open(&path, &limits).err().unwrap();
+            assert!(error.contains(problem), "{error}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -27,6 +27,8 @@ pub enum Firmware {
 pub struct Frame {
     seq: u16,
     announced: Duration,
+    /// Accepted frames before it
+    index: u64,
     length: usize,
     data: Vec<u8>,
     last_data: Duration,
@@ -234,7 +236,7 @@ impl Model {
                         self.event(at, &old, 1, 0x10);
                     }
                     if good_header {
-                        let bad = (self.bad)(self.accepted - 1);
+                        let bad = (self.bad)(frame.index);
                         self.drawing = Some(Drawing { frame, done: at + self.decode, bad });
                     } else {
                         self.event(at, &frame, 2, 0x20);
@@ -341,7 +343,7 @@ impl Model {
         let seq = [r[7], r[8]];
         if status == 0 {
             let seq = u16::from_le_bytes(seq);
-            self.receiving = Some(Frame { seq, announced: now, length, data: Vec::new(), last_data: now });
+            self.receiving = Some(Frame { seq, announced: now, index: self.accepted, length, data: Vec::new(), last_data: now });
             self.accepted += 1;
             assert!(!self.recent_seqs.contains(&seq), "seq {seq} used again within 64 frames");
             self.recent_seqs.push_back(seq);

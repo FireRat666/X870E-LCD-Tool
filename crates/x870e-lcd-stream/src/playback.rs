@@ -165,13 +165,23 @@ impl Drop for Playback {
     }
 }
 
+/// What the thread waits for
+#[derive(Clone, Copy)]
+enum Next {
+    /// The decoded frame
+    Frame(FrameTime),
+    /// The end of the last frame, at this position
+    End(Duration),
+}
+
 fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, clock: &dyn Clock) {
     let mut frame = vec![0; frame_size];
-    // A decoded frame that is not due yet
-    let mut waiting: Option<FrameTime> = None;
+    let mut waiting: Option<Next> = None;
     // A moment and the position shown then. Not known at the start and after a pause.
     let mut anchor: Option<(Duration, Duration)> = None;
     let mut previous: Option<Duration> = None;
+    // Time of one frame, and whether frames were left out since the previous one
+    let (mut interval, mut jumped) = (Duration::ZERO, false);
     // The first frame after a seek is shown even if the playback is paused.
     let mut show_one = true;
     let mut ended = false;
@@ -202,17 +212,20 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
             continue;
         }
 
-        let time = match waiting {
-            Some(time) => time,
+        let next = match waiting {
+            Some(next) => next,
             None => match decoder.read(&mut frame) {
-                Ok(Some(time)) => time,
+                Ok(Some(time)) => Next::Frame(time),
                 // Interrupted: this is not the end of the source.
                 _ if shared.stop.load(Ordering::Relaxed) || shared.requested_seek().is_some() => continue,
-                Ok(None) => {
-                    ended = true;
-                    shared.stop_with(None);
-                    continue;
-                }
+                Ok(None) => match previous {
+                    Some(position) => Next::End(position + interval),
+                    None => {
+                        ended = true;
+                        shared.stop_with(None);
+                        continue;
+                    }
+                },
                 Err(e) => {
                     ended = true;
                     shared.stop_with(Some(e));
@@ -220,10 +233,10 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
                 }
             },
         };
-        waiting = Some(time);
+        waiting = Some(next);
 
         let mut lag = Duration::ZERO;
-        if let FrameTime::At(position) = time {
+        if let Next::Frame(FrameTime::At(position)) | Next::End(position) = next {
             let now = clock.now();
             let (then, start) = *anchor.get_or_insert((now, position));
             let due = then + position.saturating_sub(start);
@@ -233,6 +246,12 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
             }
             lag = now - due;
         }
+        let Next::Frame(time) = next else {
+            waiting = None;
+            ended = true;
+            shared.stop_with(None);
+            continue;
+        };
 
         {
             let mut slot = shared.slot();
@@ -247,11 +266,16 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
         show_one = false;
 
         if let FrameTime::At(position) = time {
+            if let (Some(previous), false) = (previous, jumped) {
+                interval = position.saturating_sub(previous);
+            }
+            jumped = false;
             if lag > MAX_LAG {
                 let target = position + lag + JUMP_AHEAD;
                 match decoder.seek(target) {
-                    Ok(jumped) => {
-                        if let (true, Some(previous)) = (jumped, previous) {
+                    Ok(done) => {
+                        jumped = done;
+                        if let (true, Some(previous)) = (done, previous) {
                             let interval = position.saturating_sub(previous).as_secs_f64();
                             if interval > 0.0 {
                                 shared.slot().dropped += ((target - position).as_secs_f64() / interval) as u64;

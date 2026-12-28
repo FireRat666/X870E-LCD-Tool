@@ -242,6 +242,37 @@ fn a_file_in_the_panels_memory_is_shown_without_a_load() {
 }
 
 #[test]
+fn a_file_that_is_gone_is_not_taken_from_the_panels_memory() {
+    // The panel changes its screen long after the command.
+    let mut model = PanelModel::new(|m| m.late = 10);
+    *model.file(Slot::avi(1)) = Some(avi());
+    let mut panel = Animations::connect(&mut model).unwrap();
+    panel.show(1, &mut go).unwrap();
+    panel.erase(Slot::avi(1)).unwrap();
+    assert!(panel.show(1, &mut go).unwrap_err().to_string().contains("no file"));
+    // Also after an upload that did not end well
+    panel.upload(Slot::avi(1), &avi(), &mut go).unwrap();
+    panel.show(1, &mut go).unwrap();
+    let mut left = 3;
+    panel.upload(Slot::avi(1), &avi(), &mut |_| { left -= 1; left > 0 }).unwrap_err();
+    assert!(panel.show(1, &mut go).unwrap_err().to_string().contains("no file"));
+}
+
+#[test]
+fn a_choice_without_an_answer_is_taken_back() {
+    let mut model = PanelModel::new(|_| {});
+    for slot in [1, 2] {
+        *model.file(Slot::avi(slot)) = Some(avi());
+    }
+    Animations::connect(&mut model).unwrap().set_background(Slot::avi(1), LOOK, false, &mut go).unwrap();
+    model.mute_choices = 3; // as often as it is asked
+    let mut panel = Animations::connect(&mut model).unwrap();
+    let error = panel.set_background(Slot::avi(2), LOOK, false, &mut go).unwrap_err();
+    assert!(matches!(error, AnimationError::Silent("use this background")));
+    assert_eq!(panel.state().unwrap().choice.background, Some(Slot::avi(1)));
+}
+
+#[test]
 fn a_busy_storage_is_not_the_last_word() {
     let mut model = PanelModel::new(|m| m.busy_loads = 2);
     *model.file(Slot::avi(1)) = Some(avi());

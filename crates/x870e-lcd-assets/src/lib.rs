@@ -55,8 +55,21 @@ pub type Result<T> = std::result::Result<T, AssetError>;
 
 /// Reads a file of at most `limit` bytes.
 pub(crate) fn read_limited(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path);
-    read_open(file.map_err(|source| AssetError::Io { path: path.to_path_buf(), source })?, path, limit)
+    read_open(open_file(path)?, path, limit)
+}
+
+/// Opens a regular file. A pipe in its place is an error, not a wait for its other end.
+pub(crate) fn open_file(path: &std::path::Path) -> Result<std::fs::File> {
+    let io = |source| AssetError::Io { path: path.to_path_buf(), source };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(io(std::io::Error::other("not a regular file")));
+    }
+    Ok(file)
 }
 
 /// The same for an open file. `path` is only for the errors.

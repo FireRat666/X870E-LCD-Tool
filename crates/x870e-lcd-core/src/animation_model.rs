@@ -62,6 +62,8 @@ pub struct PanelModel {
     pub choice: [u8; 7],
     pub saved: Option<[u8; 7]>,
     pub blocked: bool,
+    /// So many choices are taken without an answer.
+    pub mute_choices: u32,
     /// The last command `51`: screen and its two arguments
     pub screen: [u8; 3],
     /// All commands that came, without zeros at the end
@@ -106,6 +108,7 @@ impl PanelModel {
             upload: None,
             load: Load::default(),
             loads: 0,
+            mute_choices: 0,
             files_changed: false,
             coming: None,
             blocks: 0,
@@ -261,6 +264,10 @@ impl PanelModel {
         }
         if r[2] == 2 {
             self.show_background();
+        }
+        if self.mute_choices > 0 {
+            self.mute_choices -= 1;
+            return;
         }
         self.report(&[0xec, 0x7c, 0, r[2]]);
     }

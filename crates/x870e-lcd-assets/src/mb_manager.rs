@@ -50,7 +50,7 @@ fn number(data: &[u8], at: u64, len: u64) -> Result<u64> {
 /// Reads the program from the ZIP file, or the program itself.
 pub fn read_program(path: &Path) -> Result<Vec<u8>> {
     let io = |source| AssetError::Io { path: path.to_path_buf(), source };
-    let mut file = File::open(path).map_err(io)?;
+    let mut file = crate::open_file(path)?;
     let size = file.metadata().map_err(io)?.len();
     let mut start = Vec::new();
     file.by_ref().take(4).read_to_end(&mut start).map_err(io)?;

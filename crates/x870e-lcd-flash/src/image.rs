@@ -157,7 +157,7 @@ fn check_custom(data: &[u8]) -> Result<bool> {
         );
         let address = handler & !1;
         ensure!(
-            (IMAGE_BASE + VERSION.end as u32..CODE_END - 8).contains(&address),
+            (IMAGE_BASE + VERSION.end as u32..=CODE_END - 8).contains(&address),
             "This image cannot start: the {what} 0x{handler:08x} is outside the code region"
         );
         let code = &data[(address - IMAGE_BASE) as usize..][..8];
@@ -306,6 +306,19 @@ pub mod tests {
         }
         // An unused entry may stay empty, but may not be wrong
         assert!(refused(|d| put(d, 7 * 4, 0x1234_5679)).contains("handler 7"));
+    }
+
+    #[test]
+    fn a_handler_may_be_the_last_code() {
+        let at = |address: u32| {
+            let mut data = custom_image();
+            let end = (CODE_END - IMAGE_BASE) as usize;
+            data[end - 8..end].fill(0x11);
+            put(&mut data, 7 * 4, address + 1);
+            check_custom(&data)
+        };
+        assert!(at(CODE_END - 8).is_ok());
+        assert!(at(CODE_END - 6).is_err());
     }
 
     #[test]

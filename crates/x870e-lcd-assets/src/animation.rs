@@ -32,17 +32,17 @@ enum Source {
 }
 
 /// Tells whether a path still leads to the same file. Its content can change.
-type FileId = (u64, u64, Option<std::time::SystemTime>);
+pub(crate) type FileId = (u64, u64, Option<std::time::SystemTime>);
 
 #[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> FileId {
+pub(crate) fn file_id(meta: &std::fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
     // The numbers of a deleted file are used again, but not with its time of creation.
     (meta.dev(), meta.ino(), meta.created().ok())
 }
 
 #[cfg(not(unix))]
-fn file_id(meta: &std::fs::Metadata) -> FileId {
+pub(crate) fn file_id(meta: &std::fs::Metadata) -> FileId {
     (0, 0, meta.created().ok())
 }
 
@@ -139,14 +139,19 @@ impl Animation {
 
     /// Takes the PNG and JPEG files of a directory in the order of their names.
     pub fn from_dir(dir: &Path, fps: f32) -> Result<Self> {
+        Self::from_listing(dir, dir, fps)
+    }
+
+    /// The same for a directory that is open: `listing` leads to the open one.
+    pub(crate) fn from_listing(listing: &Path, dir: &Path, fps: f32) -> Result<Self> {
         if !(0.1..=240.0).contains(&fps) {
             return error(format!("{fps} frames per second"));
         }
         let io = |source| AssetError::Io { path: dir.to_path_buf(), source };
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(io)? {
+        for entry in std::fs::read_dir(listing).map_err(io)? {
             let entry = entry.map_err(io)?;
-            let path = entry.path();
+            let path = dir.join(entry.file_name());
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             // metadata() does not follow links: a link could leave the pack.
             let meta = entry.metadata().map_err(io)?;
