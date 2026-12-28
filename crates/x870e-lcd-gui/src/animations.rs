@@ -290,6 +290,7 @@ impl App {
 
     fn animation_job(&mut self, text: &str, job: AnimationJob) {
         self.start_job(text.to_string());
+        self.animation_running = true;
         self.own.cancel_job = Arc::default();
         self.set_live(false);
         self.send(Command::Animation(job, self.own.cancel_job.clone()));

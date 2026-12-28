@@ -264,12 +264,22 @@ pub fn check_pack_id(id: &str) -> Result<()> {
 }
 
 /// Gives packs their names back that were set aside while they were replaced, if that was
-/// interrupted: `.NAME.PROCESS.old`. One whose name is taken stays as it is.
+/// interrupted: `.NAME.PROCESS.old`. One whose name is taken stays as it is. Does nothing
+/// while a program is replacing a pack: that one still needs what it set aside.
 pub fn restore_moved_packs(packs_dir: &Path) {
+    let mut lock = None;
     for entry in std::fs::read_dir(packs_dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let id = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".old")?.rsplit_once('.'));
         let Some((id, process)) = id else { continue };
+        if lock.is_none() {
+            let file = open_lock(packs_dir);
+            if file.as_ref().is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+                return;
+            }
+            // Held until the end, if there is one
+            lock = Some(file);
+        }
         let target = packs_dir.join(id);
         let ours = process.parse::<u32>().is_ok() && check_pack_id(id).is_ok();
         if ours && !target.exists() && AssetPack::open(&entry.path()).is_ok() {
@@ -277,6 +287,11 @@ pub fn restore_moved_packs(packs_dir: &Path) {
             let _ = std::fs::rename(entry.path(), target);
         }
     }
+}
+
+/// The file that is locked while a pack is set aside
+pub(crate) fn open_lock(packs_dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(packs_dir.join(".lock"))
 }
 
 /// File next to the packs that holds the name of the selected one.

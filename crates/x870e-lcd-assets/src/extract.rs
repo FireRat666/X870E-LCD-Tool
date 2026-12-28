@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::firmware::{preload, Firmware};
 use crate::mb_manager;
-use crate::pack::{check_pack_id, restore_moved_packs, AnimationEntry, FontEntry, Manifest, MANIFEST};
+use crate::pack::{check_pack_id, open_lock, restore_moved_packs, AnimationEntry, FontEntry, Manifest, MANIFEST};
 use crate::{read_limited, AssetError, AssetPack, Result};
 
 const MAX_FIRMWARE: u64 = 64 * 1024 * 1024;
@@ -93,7 +93,16 @@ fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
         let _ = std::fs::remove_dir_all(work);
         return Ok(());
     }
-    // In two steps. `restore_moved_packs` knows this name, in case that the first one is the last.
+    replace_in_steps(work, target)
+}
+
+/// In two steps. `restore_moved_packs` knows the name in between, in case that the first one is
+/// the last.
+fn replace_in_steps(work: &Path, target: &Path) -> Result<()> {
+    // Keeps other programs and threads from restoring the old pack between the steps. Not every
+    // file system can lock.
+    let lock = target.parent().and_then(|dir| open_lock(dir).ok());
+    let _ = lock.as_ref().map(|file| file.lock());
     let old = work.with_extension("old");
     std::fs::rename(target, &old).map_err(|e| io(target, e))?;
     if let Err(e) = std::fs::rename(work, target) {
@@ -219,7 +228,8 @@ mod tests {
         assert_eq!(name(), "old");
         publish(&work, &target, true).unwrap();
         assert_eq!(name(), "new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let left = std::fs::read_dir(&dir).unwrap().flatten().filter(|entry| entry.file_name() != ".lock");
+        assert_eq!(left.count(), 1);
 
         // The program ended between the two steps, once for a pack that is there again
         std::fs::rename(&target, dir.join(".p.77.old")).unwrap();
@@ -228,6 +238,29 @@ mod tests {
         assert_eq!(crate::list_packs(&dir).len(), 2);
         assert_eq!(name(), "new");
         assert_eq!(AssetPack::open(&dir.join("q.r")).unwrap().manifest.name, "newer");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_set_aside_is_not_restored_while_it_is_being_replaced() {
+        let dir = std::env::temp_dir().join(format!("x870e-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = |name: &str| {
+            create_dir(&dir.join(name)).unwrap();
+            write(&dir.join(name).join(MANIFEST), &json(&Manifest::new(name)).unwrap()).unwrap();
+        };
+        pack(".p.1.old");
+        let lock = open_lock(&dir).unwrap();
+        lock.lock().unwrap();
+        assert!(crate::list_packs(&dir).is_empty());
+        drop(lock);
+        // The program that set it aside is gone
+        assert_eq!(crate::list_packs(&dir).len(), 1);
+
+        pack(".p.1.tmp");
+        replace_in_steps(&dir.join(".p.1.tmp"), &dir.join("p")).unwrap();
+        assert_eq!(AssetPack::open(&dir.join("p")).unwrap().manifest.name, ".p.1.tmp");
+        assert!(!dir.join(".p.1.old").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

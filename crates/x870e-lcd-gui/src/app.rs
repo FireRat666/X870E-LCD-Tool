@@ -202,6 +202,8 @@ pub struct App {
     pub crop: Option<CropWindow>,
     /// An upload or erase is running.
     pub busy: bool,
+    /// That job is one of the animations, which can be cancelled.
+    pub animation_running: bool,
     pub progress: Option<String>,
 
     pub own: OwnState,
@@ -293,6 +295,7 @@ impl App {
             image_path: None,
             crop: None,
             busy: false,
+            animation_running: false,
             progress: None,
             own: OwnState::new(demo),
             packs: Vec::new(),
@@ -465,6 +468,7 @@ impl App {
 
     pub fn start_job(&mut self, text: String) {
         self.busy = true;
+        self.animation_running = false;
         self.progress = Some(text);
         self.message = None;
     }
@@ -600,6 +604,15 @@ impl App {
                     self.look_at(View::Wallpaper(0));
                     self.on_panel = Some(View::Wallpaper(0));
                     self.say(format!("Slot {slot} is empty. The panel shows factory wallpaper 0."));
+                }
+                Event::SlotStored(slot) => {
+                    self.own.slot_changed(slot);
+                    if slot.kind == FileKind::Jpeg {
+                        self.reload_catalog(slot.number);
+                    }
+                    if !self.demo {
+                        self.own.reload_names();
+                    }
                 }
                 Event::AnimationInfo(info) => self.own.set_info(info),
                 Event::AnimationDone { text, warning, shown } => {
@@ -772,7 +785,7 @@ impl App {
                 if let Some(progress) = &self.progress {
                     ui.spinner();
                     ui.label(progress);
-                    let job = self.busy && self.tab == Tab::Animations;
+                    let job = self.busy && self.animation_running;
                     let text = if job { "Cancel the conversion" } else { "Cancel" };
                     if self.own.converting && style::button(ui, text, None) {
                         self.own.cancel_conversion.store(true, Ordering::Relaxed);

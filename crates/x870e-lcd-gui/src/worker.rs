@@ -102,6 +102,8 @@ pub enum Event {
     Erased { slot: u8 },
     JobFailed(String),
     PreloadCopied(std::path::PathBuf),
+    /// A job of the animations has put another file in this slot. It can still fail to show it.
+    SlotStored(Slot),
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
     /// A job of the animations is over. `warning`: what went wrong on this computer.
@@ -211,11 +213,12 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
             device = None; // close it first: it cannot be opened twice
             match LcdDevice::open() {
                 Ok(mut opened) => {
-                    events.send(Event::Connected(opened.model()));
+                    // Before `Connected`, which enables the controls: a late answer would undo a change.
                     match opened.display_options() {
                         Ok(options) => events.send(Event::DisplayOptions(options)),
                         Err(e) => events.send(Event::Failed(explain(&e))),
                     }
+                    events.send(Event::Connected(opened.model()));
                     device = Some(opened);
                 }
                 Err(e) => events.send(Event::Disconnected(explain(&e))),
@@ -355,7 +358,7 @@ fn run_animation(
         !cancel.load(Ordering::Relaxed)
     };
     let look = matches!(job, AnimationJob::Look);
-    let result = animation_job(&mut panel, job, &mut step, keep);
+    let result = animation_job(&mut panel, job, &mut step, keep, events);
     // Also after an error: a failed upload changes what is stored.
     let info = panel.state().and_then(|state| Ok((state, panel.storage()?)));
     match info {
@@ -398,6 +401,7 @@ fn animation_job(
     job: AnimationJob,
     step: &mut dyn FnMut(Step) -> bool,
     keep: Option<Keep>,
+    events: &Events,
 ) -> Result<Option<Done>, AnimationError> {
     let saved = |save: bool| if save { ", and saved" } else { "" };
     let mut warning = None;
@@ -411,6 +415,7 @@ fn animation_job(
         AnimationJob::Upload { slot, title, data, place, save, file } => {
             panel.upload(slot, &data, step)?;
             remember(slot, Change::Stored { title: &title, data: &data });
+            events.send(Event::SlotStored(slot));
             show_animation(panel, slot, place, save, step)?;
             (format!("Stored in {slot} and on the panel{}.", saved(save)), Some(Shown { slot, place, file }))
         }
@@ -660,10 +665,14 @@ mod tests {
         }
         // Never before the panel has shown it
         let mut model = PanelModel::new(|m| m.undecodable = Some(Slot::avi(2)));
-        let (events, _rx) = Events::new(&egui::Context::default());
+        let (events, rx) = Events::new(&egui::Context::default());
         let cancel = AtomicBool::new(false);
         assert!(run_animation(LcdModel::Extreme, &mut model, upload(behind, true), &cancel, &events, None).is_err());
         assert_eq!(model.saved, None);
+        // The slot has the new file all the same
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, Event::SlotStored(slot) if *slot == Slot::avi(2))));
+        assert!(!events.iter().any(|e| matches!(e, Event::AnimationDone { .. })));
     }
 
     #[test]

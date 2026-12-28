@@ -270,6 +270,40 @@ fn a_limit_of_the_frame_rate_is_kept_and_can_be_lifted() {
     assert_eq!(gaps[10..], [ms(10); 9]);
 }
 
+/// A panel that never shows the picture
+struct Lossy(FakeClock, Vec<Duration>);
+
+impl FrameTransport for Lossy {
+    fn send(&mut self, _: &[u8]) -> Result<Delivery> {
+        self.1.push(self.0.now());
+        self.0.sleep(ms(10));
+        Ok(Delivery::Sent)
+    }
+    fn wait_ready(&mut self, _: &dyn Clock, _: Duration) -> Result<()> {
+        Ok(())
+    }
+    fn picture_lost(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn finish(&mut self) {}
+}
+
+#[test]
+fn the_last_picture_is_repeated_within_the_limit() {
+    let clock = FakeClock::new();
+    let mut panel = Lossy(clock.clone(), vec![]);
+    let stats = StreamerStats::new(0);
+    stats.max_fps.store(1, Ordering::Relaxed);
+    let mut count = 0;
+    let mut source = |_: &mut Vec<u8>, _: &StreamerStats| {
+        count += 1;
+        Ok(if count > 1 { Taken::End } else { Taken::Frame })
+    };
+    stream(&mut source, &mut panel, &clock, &stats, FRAME, |_| {}).unwrap();
+    assert_eq!(panel.1, [0, 1000, 2000, 3000, 4000].map(ms));
+    assert_eq!(clock.now(), ms(1000) + FLUSH);
+}
+
 #[test]
 fn every_frame_of_a_test_pattern_is_another_picture() {
     for pattern in ["vertical-split", "colorbars", "gradient"] {

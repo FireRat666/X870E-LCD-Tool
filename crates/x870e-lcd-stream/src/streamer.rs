@@ -272,6 +272,7 @@ fn flush(
                 on_sent(picture);
             }
             transport.wait_ready(clock, stats.settle())?;
+            clock.sleep((start + stats.interval()).min(end).saturating_sub(clock.now()));
         } else if transport.picture_pending()? {
             clock.sleep(POLL);
         } else {

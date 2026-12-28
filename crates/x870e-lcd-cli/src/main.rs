@@ -509,9 +509,10 @@ fn run_assets(command: AssetCommands) -> Result<()> {
             restore_moved_packs(&dir);
             let installed = dir.join(&pack);
             let pack = AssetPack::open(if installed.is_dir() { &installed } else { &pack })?;
-            let problems = pack.problems();
+            let skin = Skin::from_pack(&pack);
+            let problems = all_problems(pack.problems(), &skin.problems);
             problems.iter().for_each(|p| println!("✗ {p}"));
-            println!("Not in the pack: {}", Skin::from_pack(&pack).missing().join(", "));
+            println!("Not in the pack: {}", skin.missing().join(", "));
             anyhow::ensure!(problems.is_empty(), "{} asset(s) cannot be used", problems.len());
             println!("✓ All assets of \"{}\" can be used.", pack.manifest.name);
         }
@@ -519,9 +520,27 @@ fn run_assets(command: AssetCommands) -> Result<()> {
     Ok(())
 }
 
+/// What is wrong with single assets, and what goes wrong only when all are used together, such
+/// as too much memory. The same problem is told once.
+fn all_problems(mut single: Vec<String>, together: &[String]) -> Vec<String> {
+    for problem in together {
+        if !single.contains(problem) {
+            single.push(problem.clone());
+        }
+    }
+    single
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_tells_every_problem_once() {
+        let text = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(all_problems(text(&["a", "b"]), &text(&["b", "memory"])), ["a", "b", "memory"]);
+        assert!(all_problems(vec![], &[]).is_empty());
+    }
 
     /// Only parses the arguments: nothing here opens the device.
     #[test]
