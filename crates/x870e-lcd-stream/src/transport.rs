@@ -43,6 +43,16 @@ pub trait FrameTransport: Send {
     fn finish(&mut self);
 }
 
+/// What the user wants
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Method {
+    /// JPEG frames if the firmware can take them, otherwise raw ones
+    #[default]
+    Auto,
+    /// Raw frames with a wait after each, also with the custom firmware
+    Raw,
+}
+
 /// How the frames are sent
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -72,10 +82,13 @@ pub fn choose_mode(link: &mut dyn PanelLink) -> Result<(Mode, Option<x870e_lcd_c
     })
 }
 
-/// Opens the panel with the best way of sending its firmware offers.
-pub fn open() -> Result<(Box<dyn FrameTransport>, Mode)> {
+/// Opens the panel. `Auto` takes the best way of sending its firmware offers.
+pub fn open(method: Method) -> Result<(Box<dyn FrameTransport>, Mode)> {
     let mut device = LcdDevice::open_for(Feature::Streaming).context("Failed to open ASUS ROG X870E LCD panel over USB")?;
-    let (mode, capabilities) = choose_mode(&mut device)?;
+    let (mode, capabilities) = match method {
+        Method::Auto => choose_mode(&mut device)?,
+        Method::Raw => (Mode::Raw("this method was selected".into()), None),
+    };
     let Some(capabilities) = capabilities else {
         return Ok((Box::new(PanelTransport::new(device)?), mode));
     };
@@ -98,7 +111,7 @@ pub struct PanelTransport {
 
 impl PanelTransport {
     /// Switches the panel to its stream screen.
-    fn new(device: LcdDevice) -> Result<Self> {
+    fn new(mut device: LcdDevice) -> Result<Self> {
         device.enter_frame_stream().context("Failed to set LCD panel to Frame Stream mode")?;
         Ok(Self { device })
     }

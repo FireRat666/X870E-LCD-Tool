@@ -13,7 +13,7 @@ use x870e_lcd_core::FRAME_RAW_SIZE;
 
 use crate::clock::{Clock, SystemClock};
 use crate::playback::{Playback, Taken};
-use crate::transport::{self, Delivery, FrameTransport, Mode};
+use crate::transport::{self, Delivery, FrameTransport, Method, Mode};
 
 /// Shortest wait after a frame that is known not to tear with the patched firmware
 pub const SAFE_PACING_MS: u64 = 200;
@@ -34,6 +34,16 @@ const FLUSH: Duration = Duration::from_secs(4);
 /// The frame rate is the average over this time.
 const FPS_WINDOW: Duration = Duration::from_secs(4);
 
+/// How the user wants the frames to be sent
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sending {
+    pub method: Method,
+    /// Wait after each raw frame
+    pub pacing_ms: u64,
+    /// Most frames per second. 0: no limit
+    pub max_fps: u32,
+}
+
 #[derive(Clone)]
 pub struct StreamerStats {
     pub running: Arc<AtomicBool>,
@@ -47,6 +57,8 @@ pub struct StreamerStats {
     transfer: Arc<Mutex<Duration>>,
     /// Wait after a frame, in milliseconds. May be changed while streaming.
     pub pacing_ms: Arc<AtomicU64>,
+    /// Most frames per second, 0 for no limit. May be changed while streaming.
+    pub max_fps: Arc<AtomicU32>,
     /// Why the stream ended, if something failed
     error: Arc<Mutex<Option<String>>>,
     /// Numbers of a panel that reports what it shows
@@ -64,6 +76,7 @@ impl StreamerStats {
             fps: Arc::default(),
             transfer: Arc::default(),
             pacing_ms: Arc::new(AtomicU64::new(pacing_ms)),
+            max_fps: Arc::default(),
             error: Arc::default(),
             panel: Arc::default(),
             mode: Arc::default(),
@@ -101,10 +114,18 @@ impl StreamerStats {
         Duration::from_millis(self.pacing_ms.load(Ordering::Relaxed))
     }
 
+    /// Shortest time from one frame to the next
+    fn interval(&self) -> Duration {
+        match self.max_fps.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            fps => Duration::from_secs(1) / fps,
+        }
+    }
+
     /// The most frames per second that the measured transfer and the wait allow
     pub fn max_fps(&self) -> Option<f32> {
         let transfer = self.transfer();
-        (!transfer.is_zero()).then(|| 1.0 / (transfer + self.settle()).as_secs_f32())
+        (!transfer.is_zero()).then(|| 1.0 / (transfer + self.settle()).max(self.interval()).as_secs_f32())
     }
 
     pub fn summary(&self) -> String {
@@ -226,6 +247,7 @@ pub fn stream(
             on_sent(&shown);
         }
         transport.wait_ready(clock, stats.settle())?;
+        clock.sleep((now + stats.interval()).saturating_sub(clock.now()));
         if let Ok(mut panel) = stats.panel.lock() {
             *panel = transport.status();
         }
@@ -287,28 +309,28 @@ impl Drop for StreamerHandle {
 /// Opens the panel and streams `source` to it in a thread of its own.
 pub fn start_stream(
     source: impl FrameSource + 'static,
-    pacing_ms: u64,
+    sending: Sending,
     on_sent: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<StreamerHandle> {
-    let (transport, mode) = transport::open()?;
-    Ok(start_stream_to(transport, mode, source, pacing_ms, on_sent))
+    let (transport, mode) = transport::open(sending.method)?;
+    Ok(start_stream_to(transport, mode, source, sending, on_sent))
 }
 
 /// Opens the panel, and only then starts a source that plays in real time: nothing of it is
 /// missed while the panel gets ready.
-pub fn start_playback(play: impl FnOnce() -> Result<Playback>, pacing_ms: u64) -> Result<StreamerHandle> {
-    let (transport, mode) = transport::open()?;
-    start_playback_to(transport, mode, play, pacing_ms)
+pub fn start_playback(play: impl FnOnce() -> Result<Playback>, sending: Sending) -> Result<StreamerHandle> {
+    let (transport, mode) = transport::open(sending.method)?;
+    start_playback_to(transport, mode, play, sending)
 }
 
 fn start_playback_to(
     mut transport: Box<dyn FrameTransport>,
     mode: Mode,
     play: impl FnOnce() -> Result<Playback>,
-    pacing_ms: u64,
+    sending: Sending,
 ) -> Result<StreamerHandle> {
     match play() {
-        Ok(playback) => Ok(start_stream_to(transport, mode, playback, pacing_ms, |_| {})),
+        Ok(playback) => Ok(start_stream_to(transport, mode, playback, sending, |_| {})),
         Err(e) => {
             transport.finish();
             Err(e)
@@ -320,10 +342,11 @@ pub fn start_stream_to(
     mut transport: Box<dyn FrameTransport>,
     mode: Mode,
     mut source: impl FrameSource + 'static,
-    pacing_ms: u64,
+    sending: Sending,
     on_sent: impl FnMut(&[u8]) + Send + 'static,
 ) -> StreamerHandle {
-    let stats = StreamerStats::new(pacing_ms);
+    let stats = StreamerStats::new(sending.pacing_ms);
+    stats.max_fps.store(sending.max_fps, Ordering::Relaxed);
     info!("{}", mode.message());
     if let Ok(mut m) = stats.mode.lock() {
         *m = Some(mode);

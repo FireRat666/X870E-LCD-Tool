@@ -25,7 +25,8 @@ use crate::gui::StreamGuiApp;
 use crate::clock::SystemClock;
 use crate::playback::{Playback, RawPipe, Taken};
 use crate::renderer::{DashboardData, ThemeColor};
-use crate::streamer::{PACING_WARNING, SAFE_PACING_MS};
+use crate::streamer::{Sending, PACING_WARNING, SAFE_PACING_MS};
+use crate::transport::Method;
 
 /// Time between two readings of the sensors
 const SENSOR_INTERVAL: Duration = Duration::from_millis(500);
@@ -37,6 +38,24 @@ const SENSOR_INTERVAL: Duration = Duration::from_millis(500);
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(clap::Args)]
+struct SendingArgs {
+    /// auto: JPEG frames if the panel has the custom firmware. raw: whole frames with a wait
+    /// after each, as for the stock and the patched firmware
+    #[arg(long, value_enum, default_value_t)]
+    method: Method,
+
+    /// Most frames per second sent to the panel. Without this option there is no limit
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=30))]
+    max_fps: Option<u32>,
+}
+
+impl SendingArgs {
+    fn with_pacing(&self, pacing_ms: u64) -> Sending {
+        Sending { method: self.method, pacing_ms, max_fps: self.max_fps.unwrap_or(0) }
+    }
 }
 
 #[derive(Subcommand)]
@@ -67,9 +86,12 @@ enum Commands {
         #[arg(long)]
         pack: Option<String>,
 
-        /// Wait after each frame in milliseconds. Below 200 the picture can tear
+        /// Wait after each raw frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
+
+        #[command(flatten)]
+        sending: SendingArgs,
     },
 
     /// Stream video file (MP4, MKV, WebM, GIF, etc.) directly to the ROG LCD panel
@@ -77,9 +99,12 @@ enum Commands {
         /// Path to the video file
         path: PathBuf,
 
-        /// Wait after each frame in milliseconds. Below 200 the picture can tear
+        /// Wait after each raw frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 200)]
         pacing_ms: u64,
+
+        #[command(flatten)]
+        sending: SendingArgs,
 
         /// Scaling mode: fill (crop to 9:16), fit (letterbox), stretch
         #[arg(long, default_value = "fill")]
@@ -96,9 +121,12 @@ enum Commands {
         #[arg(default_value = "vertical-split")]
         pattern: String,
 
-        /// Wait after each frame in milliseconds. Below 200 the picture can tear
+        /// Wait after each raw frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
+
+        #[command(flatten)]
+        sending: SendingArgs,
     },
 
     /// Stream a static image
@@ -119,17 +147,41 @@ enum Commands {
         reset: bool,
     },
 
+    /// Change how the custom firmware drives the display while it streams, to look for the
+    /// cause of a disturbed picture. Lasts until the panel restarts. Works while another
+    /// program streams
+    Display {
+        /// The display gets its data from the memory before the decoder does (on after a start)
+        #[arg(long, value_parser = parse_switch)]
+        priority: Option<bool>,
+
+        /// 25 instead of 32 MHz, as for the panel's own videos: 23 instead of 30 refreshes per second
+        #[arg(long, value_parser = parse_switch)]
+        slow_clock: Option<bool>,
+    },
+
     /// Read raw 720x1280 BGRA8888 frames from standard input (e.g. piped from ffmpeg)
     Pipe {
-        /// Wait after each frame in milliseconds. Below 200 the picture can tear
+        /// Wait after each raw frame in milliseconds. Below 200 the picture can tear
         #[arg(short, long, default_value_t = 250)]
         pacing_ms: u64,
+
+        #[command(flatten)]
+        sending: SendingArgs,
 
         /// Frames per second of the input. Without this option each frame counts as due when
         /// it arrives, so the writing program must keep the time (ffmpeg -re)
         #[arg(long, value_parser = parse_fps)]
         fps: Option<f64>,
     },
+}
+
+fn parse_switch(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("on or off".into()),
+    }
 }
 
 fn parse_fps(text: &str) -> Result<f64, String> {
@@ -144,15 +196,20 @@ fn main() -> Result<()> {
     match cli.command {
         None => launch_gui(false, None),
         Some(Commands::Gui { demo, screenshots }) => launch_gui(demo, screenshots),
-        Some(Commands::Dashboard { title, theme, pack, pacing_ms }) => {
+        Some(Commands::Dashboard { title, theme, pack, pacing_ms, sending }) => {
             load_pack(pack.as_deref())?;
-            run_cli_dashboard(title, &theme, pacing_ms)
+            run_cli_dashboard(title, &theme, sending.with_pacing(pacing_ms))
         },
-        Some(Commands::Video { path, pacing_ms, scale, rotation }) => run_cli_video(&path, pacing_ms, &scale, rotation),
-        Some(Commands::Pattern { pattern, pacing_ms }) => run_cli_pattern(&pattern, pacing_ms),
+        Some(Commands::Video { path, pacing_ms, sending, scale, rotation }) => {
+            run_cli_video(&path, sending.with_pacing(pacing_ms), &scale, rotation)
+        },
+        Some(Commands::Pattern { pattern, pacing_ms, sending }) => {
+            run_cli_pattern(&pattern, sending.with_pacing(pacing_ms))
+        },
         Some(Commands::Image { path, fill }) => run_cli_image(&path, fill),
         Some(Commands::Diag { reset }) => run_cli_diag(reset),
-        Some(Commands::Pipe { pacing_ms, fps }) => run_cli_pipe(pacing_ms, fps),
+        Some(Commands::Display { priority, slow_clock }) => run_cli_display(priority, slow_clock),
+        Some(Commands::Pipe { pacing_ms, sending, fps }) => run_cli_pipe(sending.with_pacing(pacing_ms), fps),
     }
 }
 
@@ -201,7 +258,7 @@ fn launch_gui(demo: bool, screenshots: Option<PathBuf>) -> Result<()> {
 }
 
 /// Streams real-time hardware telemetry dashboard to the LCD panel via CLI.
-fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<()> {
+fn run_cli_dashboard(title: String, theme_name: &str, sending: Sending) -> Result<()> {
     let theme = ThemeColor::parse(theme_name).unwrap_or(ThemeColor::RogRed);
 
     let mut hw_mon = HardwareMonitor::new();
@@ -211,9 +268,9 @@ fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<
     dash_data.title = title;
     dash_data.theme = theme;
     dash_data.cpu_name = snap.cpu_name;
-    dash_data.pacing_ms = pacing_ms;
+    dash_data.pacing_ms = sending.pacing_ms;
 
-    println!("Starting live dashboard stream to ROG X870E LCD (pacing: {}ms)...", pacing_ms);
+    println!("Starting live dashboard stream to ROG X870E LCD...");
     println!("Press Ctrl+C to stop.");
 
     let mut last_reading: Option<Instant> = None;
@@ -250,7 +307,7 @@ fn run_cli_dashboard(title: String, theme_name: &str, pacing_ms: u64) -> Result<
             renderer::render_dashboard(&dash_data, buf);
             Ok(Taken::Frame)
         },
-        pacing_ms,
+        sending,
         |_| {},
     )?;
 
@@ -296,7 +353,7 @@ fn wait_for_stream(mut handle: streamer::StreamerHandle) -> Result<()> {
 }
 
 /// Plays and streams a video file to the LCD panel via CLI.
-fn run_cli_video(path: &PathBuf, pacing_ms: u64, scale: &str, rotation: u32) -> Result<()> {
+fn run_cli_video(path: &PathBuf, sending: Sending, scale: &str, rotation: u32) -> Result<()> {
     let mut config = media::MediaConfig::default();
     config.scale_mode = match scale.to_lowercase().as_str() {
         "fit" | "letterbox" => media::ScaleMode::Fit,
@@ -310,14 +367,14 @@ fn run_cli_video(path: &PathBuf, pacing_ms: u64, scale: &str, rotation: u32) -> 
         _ => media::Rotation::Rot0,
     };
 
-    println!("Streaming video '{}' to ROG X870E LCD (pacing: {}ms)...", path.display(), pacing_ms);
+    println!("Streaming video '{}' to ROG X870E LCD...", path.display());
     println!("Press Ctrl+C to stop.");
 
-    wait_for_stream(streamer::start_playback(|| video::play_file(path, &config, &SystemClock::new()), pacing_ms)?)
+    wait_for_stream(streamer::start_playback(|| video::play_file(path, &config, &SystemClock::new()), sending)?)
 }
 
 /// Streams a dynamic test pattern to the LCD panel via CLI.
-fn run_cli_pattern(pattern: &str, pacing_ms: u64) -> Result<()> {
+fn run_cli_pattern(pattern: &str, sending: Sending) -> Result<()> {
     let pattern_owned = pattern.to_string();
     let mut frame_count = 0u32;
 
@@ -330,7 +387,7 @@ fn run_cli_pattern(pattern: &str, pacing_ms: u64) -> Result<()> {
             frame_count = frame_count.wrapping_add(1);
             Ok(Taken::Frame)
         },
-        pacing_ms,
+        sending,
         |_| {},
     )?;
 
@@ -343,7 +400,7 @@ fn run_cli_image(path: &PathBuf, fill: bool) -> Result<()> {
     let mut frame_buf = vec![0u8; FRAME_RAW_SIZE];
     renderer::image_to_bgra(&img, &mut frame_buf, fill);
 
-    let device = LcdDevice::open_for(Feature::Streaming)?;
+    let mut device = LcdDevice::open_for(Feature::Streaming)?;
     device.enter_frame_stream()?;
 
     println!("Displaying image from {} on LCD panel...", path.display());
@@ -357,6 +414,22 @@ fn run_cli_image(path: &PathBuf, fill: bool) -> Result<()> {
 fn run_cli_diag(reset: bool) -> Result<()> {
     let mut link = HidChannel::open().context("Failed to open ASUS ROG X870E LCD panel")?;
     print!("{}", diagnostics(&mut link, reset)?);
+    Ok(())
+}
+
+fn run_cli_display(priority: Option<bool>, slow_clock: Option<bool>) -> Result<()> {
+    let mut link = HidChannel::open().context("Failed to open ASUS ROG X870E LCD panel")?;
+    let page = jpeg_stream::query_diagnostics(&mut link, 0)?;
+    let Some((mut settings, _)) = jpeg_stream::display_settings(&page) else {
+        bail!("This version of the custom firmware has no display settings");
+    };
+    settings.priority = priority.unwrap_or(settings.priority);
+    settings.slow_clock = slow_clock.unwrap_or(settings.slow_clock);
+    if priority.is_some() || slow_clock.is_some() {
+        jpeg_stream::set_display_settings(&mut link, settings)?;
+    }
+    let word = |on| if on { "on" } else { "off" };
+    println!("priority {}, slow clock {}", word(settings.priority), word(settings.slow_clock));
     Ok(())
 }
 
@@ -396,14 +469,14 @@ fn diagnostics(link: &mut dyn ReportLink, reset: bool) -> Result<String> {
 }
 
 /// Streams raw 720x1280 BGRA frames read from standard input to the LCD panel.
-fn run_cli_pipe(pacing_ms: u64, fps: Option<f64>) -> Result<()> {
+fn run_cli_pipe(sending: Sending, fps: Option<f64>) -> Result<()> {
     if io::stdin().is_terminal() {
         bail!("No input. Pipe raw 720x1280 BGRA frames into this command, for example from ffmpeg");
     }
-    println!("Streaming raw 720x1280 BGRA frames from stdin (pacing: {pacing_ms}ms)...");
+    println!("Streaming raw 720x1280 BGRA frames from stdin...");
     let play = || {
         let pipe = RawPipe { input: io::stdin(), fps, frames: 0 };
         Ok(Playback::start(pipe, FRAME_RAW_SIZE, &SystemClock::new()))
     };
-    wait_for_stream(streamer::start_playback(play, pacing_ms)?)
+    wait_for_stream(streamer::start_playback(play, sending)?)
 }

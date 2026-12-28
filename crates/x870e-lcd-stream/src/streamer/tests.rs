@@ -246,6 +246,42 @@ fn a_pipe_with_a_frame_rate_is_not_played_too_fast() {
 }
 
 #[test]
+fn a_limit_of_the_frame_rate_is_kept_and_can_be_lifted() {
+    let clock = FakeClock::new();
+    let log = Arc::new(Mutex::new(Log::default()));
+    let mut transport =
+        MockTransport { clock: Box::new(clock.clone()), transfer: ms(10), fail_after: None, log: log.clone() };
+    let stats = StreamerStats::new(0);
+    stats.max_fps.store(5, Ordering::Relaxed);
+    let mut count = 0u64;
+    let mut source = |frame: &mut Vec<u8>, stats: &StreamerStats| {
+        count += 1;
+        if count == 11 {
+            stats.max_fps.store(0, Ordering::Relaxed);
+        }
+        frame.copy_from_slice(&count.to_le_bytes());
+        Ok(if count > 20 { Taken::End } else { Taken::Frame })
+    };
+    stream(&mut source, &mut transport, &clock, &stats, FRAME, |_| {}).unwrap();
+
+    let log = log.lock().unwrap();
+    let gaps: Vec<_> = log.sent.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    assert_eq!(gaps[..10], [ms(200); 10]);
+    assert_eq!(gaps[10..], [ms(10); 9]);
+}
+
+#[test]
+fn every_frame_of_a_test_pattern_is_another_picture() {
+    for pattern in ["vertical-split", "colorbars", "gradient"] {
+        let mut frames = [vec![0; FRAME_RAW_SIZE], vec![0; FRAME_RAW_SIZE]];
+        for (number, frame) in frames.iter_mut().enumerate() {
+            crate::renderer::render_pattern(pattern, 1000 + number as u32, frame);
+        }
+        assert!(frames[0] != frames[1], "{pattern} would be sent only once");
+    }
+}
+
+#[test]
 fn an_unchanged_picture_is_only_refreshed() {
     let panel = Panel { seconds: 100, ..Panel::slow() };
     let mut still = |frame: &mut Vec<u8>, _: &StreamerStats| {
@@ -309,7 +345,7 @@ fn a_source_that_cannot_start_gives_the_panel_back() {
     let clock = Box::new(FakeClock::new());
     let transport = MockTransport { clock, transfer: ms(1), fail_after: None, log: log.clone() };
     let play = || Err(anyhow::anyhow!("no ffmpeg"));
-    let result = start_playback_to(Box::new(transport), Mode::Jpeg, play, 0);
+    let result = start_playback_to(Box::new(transport), Mode::Jpeg, play, Sending::default());
     assert_eq!(result.err().unwrap().to_string(), "no ffmpeg");
     assert_eq!(log.lock().unwrap().finished, 1);
 }

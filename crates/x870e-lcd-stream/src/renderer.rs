@@ -611,8 +611,10 @@ pub fn render_pattern(pattern_name: &str, frame_count: u32, buffer: &mut [u8]) {
                 fill_rect_bgra(buffer, i * col_w, 0, col_w, HEIGHT - 180, colors[i]);
             }
             fill_rect_bgra(buffer, 0, HEIGHT - 180, WIDTH, 180, [0x20, 0x20, 0x20, 0xff]);
-            let label = format!("SMPTE COLOR TEST | FRAME {}", frame_count);
-            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 100, &label, [0xff, 0xff, 0xff, 0xff], 3);
+            // Two lines: on one the number would be outside of the picture, and each frame the same.
+            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 140, "SMPTE COLOR TEST", [0xff, 0xff, 0xff, 0xff], 3);
+            let label = format!("FRAME {}", frame_count);
+            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 80, &label, [0xff, 0xff, 0xff, 0xff], 3);
         }
         "gradient" => {
             for y in 0..HEIGHT {

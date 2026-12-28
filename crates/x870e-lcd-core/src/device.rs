@@ -6,7 +6,7 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use crate::display_options::{self, DisplayOptions};
-use crate::jpeg_stream::{PanelLink, Report, ReportLink};
+use crate::jpeg_stream::{query_screen, PanelLink, Report, ReportLink};
 use crate::protocol::{
     self, upload, DisplayMode, HwLayout, LcdModel, ASUS_VENDOR_ID, BULK_CHUNK_SIZE, BULK_EP_IN,
     BULK_EP_OUT, CUSTOM_SLOT_COUNT, PACKET_LEN, SUPPORTED_PRODUCT_IDS,
@@ -77,6 +77,9 @@ pub fn check_feature(model: LcdModel, feature: Feature) -> Result<(), LcdError> 
         LcdModel::Glacial => Err(LcdError::Unsupported(feature, model)),
     }
 }
+
+/// Longest time the panel may need to show its stream screen
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct LcdDevice {
     hid: hidapi::HidDevice,
@@ -402,10 +405,28 @@ impl LcdDevice {
     }
 
     /// Switches the LCD panel to live uncompressed video frame streaming mode (Mode 0x20)
-    pub fn enter_frame_stream(&self) -> Result<(), LcdError> {
+    ///
+    /// Returns when the panel shows it. Unless patched, the firmware first clears two
+    /// frames of memory, and refuses frames until that is done.
+    pub fn enter_frame_stream(&mut self) -> Result<(), LcdError> {
         info!("Switching LCD panel to Live Frame Stream mode (0x20)...");
-        self.set_mode(DisplayMode::FrameStream)?;
-        sleep(Duration::from_millis(100));
+        let screen = protocol::packet_set_mode(DisplayMode::FrameStream)[2];
+        // The command would build a screen that is already shown again.
+        if query_screen(self)? != Some(screen) {
+            self.set_mode(DisplayMode::FrameStream)?;
+            let start = std::time::Instant::now();
+            loop {
+                sleep(Duration::from_millis(100));
+                match query_screen(self)? {
+                    Some(shown) if shown != screen => {}
+                    // Without an answer to go by, the first frame has to show it.
+                    _ => break,
+                }
+                if start.elapsed() > SCREEN_TIMEOUT {
+                    return Err(LcdError::Panel("it does not show its stream screen".into()));
+                }
+            }
+        }
         self.drain_hid();
         Ok(())
     }
@@ -428,9 +449,12 @@ impl LcdDevice {
         self.send_hid_packet(&announce)?;
 
         // 2. Wait for ACK from controller (0xec 0x7f 0x00 ...)
-        self.wait_for_report(Duration::from_millis(500), |buf| {
-            buf.len() >= 3 && buf[0] == 0xec && buf[1] == 0x7f && buf[2] == 0x00
+        let reply = self.wait_for_report(Duration::from_millis(500), |buf| {
+            buf.len() >= 3 && buf[0] == 0xec && buf[1] == 0x7f
         })?;
+        if reply[2] != 0 {
+            return Err(LcdError::Panel(format!("it refused a raw frame (status {})", reply[2])));
+        }
 
         // 3. Write raw 3.68 MB frame data via USB Bulk Endpoint 2 OUT
         let transferred = self.usb_handle.write_bulk(

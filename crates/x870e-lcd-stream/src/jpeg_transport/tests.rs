@@ -33,6 +33,10 @@ struct Run {
 
 /// Streams a video of `fps` that is always asked for the frame of this moment.
 fn play(panel: &Panel, fps: u64, seconds: u64, largest: usize) -> Run {
+    play_limited(panel, fps, seconds, largest, 0)
+}
+
+fn play_limited(panel: &Panel, fps: u64, seconds: u64, largest: usize, max_fps: u32) -> Run {
     let mut link = panel.connect().unwrap();
     let (mode, capabilities) = choose_mode(&mut link).unwrap();
     assert_eq!(mode, Mode::Jpeg);
@@ -46,6 +50,7 @@ fn play(panel: &Panel, fps: u64, seconds: u64, largest: usize) -> Run {
     )
     .unwrap();
     let stats = StreamerStats::new(250);
+    stats.max_fps.store(max_fps, std::sync::atomic::Ordering::Relaxed);
     let (clock, mut last) = (panel.clock.clone(), None);
     let mut source = move |frame: &mut Vec<u8>, _: &StreamerStats| {
         let now = clock.now();
@@ -101,6 +106,20 @@ fn a_60_fps_video_is_limited_to_the_refresh_rate_in_real_time() {
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 2, 20) > 29.0);
     assert!(worst_delay(&model, 60) < ms(150));
+}
+
+#[test]
+fn a_low_limit_of_the_frame_rate_is_no_silence_of_the_panel() {
+    for max_fps in [1, 10] {
+        let panel = Panel::new(|_| ());
+        let run = play_limited(&panel, 30, 30, 250_000, max_fps);
+        run.result.unwrap();
+        assert_eq!(run.transport.failed + run.transport.lost_events, 0);
+        let model = panel.model.lock().unwrap();
+        let got = rate(&model, 2, 28);
+        assert!((f64::from(max_fps) * 0.9..f64::from(max_fps) * 1.05).contains(&got), "{got}");
+        assert!(worst_delay(&model, 30) < ms(150), "the newest frame is taken after the wait");
+    }
 }
 
 #[test]

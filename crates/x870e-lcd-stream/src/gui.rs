@@ -13,8 +13,8 @@ use crate::clock::SystemClock;
 use crate::media::{self, MediaConfig, Rotation, ScaleMode};
 use crate::playback::Taken;
 use crate::renderer::{self, DashboardData, DashboardSection, ThemeColor, TimezoneConfig};
-use crate::streamer::{self, FrameSource, StreamerHandle, StreamerStats, DEFAULT_PACING_MS, PACING_WARNING, SAFE_PACING_MS};
-use crate::transport::{DemoTransport, Mode};
+use crate::streamer::{self, FrameSource, Sending, StreamerHandle, StreamerStats, DEFAULT_PACING_MS, PACING_WARNING, SAFE_PACING_MS};
+use crate::transport::{DemoTransport, Method, Mode};
 use crate::video::VideoPlayer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,8 @@ struct SharedStreamConfig {
 const DASHBOARD_INTERVAL: Duration = Duration::from_millis(200);
 /// Time between two frames of a video in the preview
 const VIDEO_PREVIEW_INTERVAL: Duration = Duration::from_millis(40);
+/// Highest limit of the frame rate that can be selected. Here it means no limit
+const NO_FPS_LIMIT: u32 = 30;
 
 /// Frames of whatever is selected in the window, for the panel or the preview
 struct SelectedSource {
@@ -142,6 +144,9 @@ pub struct StreamGuiApp {
     pacing_ms: u64,
     /// Lets the user select a wait that may tear
     allow_short_pacing: bool,
+    method: Method,
+    /// 1 to `NO_FPS_LIMIT`
+    max_fps: u32,
     /// How the running stream sends its frames
     connection_message: String,
 
@@ -228,6 +233,8 @@ impl StreamGuiApp {
             seek_to: None,
             pacing_ms: DEFAULT_PACING_MS,
             allow_short_pacing: false,
+            method: Method::Auto,
+            max_fps: NO_FPS_LIMIT,
             connection_message: String::new(),
             stream: None,
             stats: StreamerStats::new(DEFAULT_PACING_MS),
@@ -396,6 +403,11 @@ impl StreamGuiApp {
         }
     }
 
+    /// The limit of the frame rate as the stream wants it: 0 for none
+    fn fps_limit(&self) -> u32 {
+        if self.max_fps >= NO_FPS_LIMIT { 0 } else { self.max_fps }
+    }
+
     /// Connects to the LCD panel and starts background frame streaming.
     fn start_streaming(&mut self) {
         self.sync_config();
@@ -409,10 +421,15 @@ impl StreamGuiApp {
             }
             new_frame_available.store(true, Ordering::Release);
         };
+        let sending = Sending { method: self.method, pacing_ms: self.pacing_ms, max_fps: self.fps_limit() };
         let started = if self.demo {
-            Ok(streamer::start_stream_to(Box::new(DemoTransport), Mode::Jpeg, source, self.pacing_ms, on_sent))
+            let mode = match self.method {
+                Method::Auto => Mode::Jpeg,
+                Method::Raw => Mode::Raw("this method was selected".into()),
+            };
+            Ok(streamer::start_stream_to(Box::new(DemoTransport), mode, source, sending, on_sent))
         } else {
-            streamer::start_stream(source, self.pacing_ms, on_sent)
+            streamer::start_stream(source, sending, on_sent)
         };
         match started {
             Ok(stream) => {
@@ -504,6 +521,7 @@ impl eframe::App for StreamGuiApp {
         self.take_screenshots(ctx);
         self.update_telemetry();
         self.stats.pacing_ms.store(self.pacing_ms, Ordering::Relaxed);
+        self.stats.max_fps.store(self.fps_limit(), Ordering::Relaxed);
         let paced = self.stream.is_none() || self.stats.needs_pacing();
         self.dashboard_data.pacing_ms = if paced { self.pacing_ms } else { 0 };
         self.dashboard_data.fps = if self.stream.is_some() { self.stats.fps() } else { 0.0 };
@@ -929,9 +947,23 @@ impl eframe::App for StreamGuiApp {
                 }
 
                 ui.separator();
-                ui.heading("Hardware Pacing");
+                ui.heading("Sending");
+                let before = self.method;
+                ui.radio_value(&mut self.method, Method::Auto, "Automatic")
+                    .on_hover_text("JPEG frames if the panel has the custom firmware, otherwise raw frames");
+                ui.radio_value(&mut self.method, Method::Raw, "Raw frames (old method)")
+                    .on_hover_text("Whole frames with a wait after each. Slower, works with every firmware");
+                if self.method != before && self.stream.is_some() {
+                    self.stop_streaming(String::new());
+                    self.start_streaming();
+                }
+                let limit = Slider::new(&mut self.max_fps, 1..=NO_FPS_LIMIT)
+                    .text("frames per second at most")
+                    .custom_formatter(|n, _| if n >= f64::from(NO_FPS_LIMIT) { "no limit".into() } else { format!("{n}") });
+                ui.add(limit);
+                ui.add_space(6.0);
                 if self.stream.is_some() && !self.stats.needs_pacing() {
-                    ui.label("The custom firmware reports each frame it shows, so no wait is needed.");
+                    ui.label("The custom firmware reports each frame it shows, so no wait is needed. To send fewer frames, lower the limit above.");
                     return;
                 }
                 let shortest = if self.allow_short_pacing { 0 } else { SAFE_PACING_MS };

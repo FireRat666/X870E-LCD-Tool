@@ -334,11 +334,14 @@ Stream custom 720×1280 content directly to the onboard LCD panel, without teari
 **With the custom firmware** (built with `STREAM=1`) the tool sends JPEG frames instead, at up to the
 panel's refresh rate of about 30 per second. It finds this out by itself; other firmware gets raw frames
 as described above. The panel reports each frame it shows, so there is no fixed wait and `--pacing-ms`
-has no effect. If the connection or the panel is too slow, the quality goes down first and then the
+has no effect. `--max-fps 10` sends fewer frames, and `--method raw` uses raw frames with
+`--pacing-ms` here too. Both are also in the window, under "Sending". If the connection or the panel is too slow, the quality goes down first and then the
 frame rate, and the video stays in real time. `x870e-lcd-stream diag` shows the firmware's own counters,
 timings and clocks, also while another program streams. The tool knows version 2 of the stream's
-protocol; with another version it sends raw frames and says so. This has only been tested with a model of the
-firmware, not yet on a panel.
+protocol; with another version it sends raw frames and says so. The first version
+of the custom firmware disturbed the picture with each frame on a real panel. Newer builds give the display
+priority, which cured it there; `diag` counts what is left as "display underruns", and
+`x870e-lcd-stream display --slow-clock on` tries a slower display clock until the panel restarts.
 
 ### 1. Interactive Desktop GUI
 Launch the graphical streaming console:

@@ -20,6 +20,7 @@ const REQUEST_DIAGNOSTICS: u8 = 1;
 const REQUEST_CANCEL: u8 = 2;
 const REQUEST_RESET: u8 = 3;
 const REQUEST_STATE: u8 = 4;
+const REQUEST_DISPLAY: u8 = 5;
 const EVENT_REPORT_ID: u8 = 0xee;
 const EVENT_STREAM: u8 = 0x21;
 
@@ -150,6 +151,40 @@ pub fn packet_cancel() -> Report {
 
 pub fn packet_reset_statistics() -> Report {
     stream_request(REQUEST_RESET, 0)
+}
+
+/// How the panel drives its display while it streams, until its next restart
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplaySettings {
+    /// The display gets its data from the memory before the decoder does
+    pub priority: bool,
+    /// 25 instead of 32 MHz pixel clock, as for the panel's own videos
+    pub slow_clock: bool,
+}
+
+impl DisplaySettings {
+    fn from_flags(flags: u8) -> Self {
+        Self { priority: flags & 1 != 0, slow_clock: flags & 2 != 0 }
+    }
+
+    fn flags(self) -> u8 {
+        u8::from(self.priority) | u8::from(self.slow_clock) << 1
+    }
+}
+
+/// The settings and the number of display underruns in page 0 of the diagnostics. `None`:
+/// this version of the custom firmware does not have them
+pub fn display_settings(page: &[u32; 15]) -> Option<(DisplaySettings, u32)> {
+    (page[14] & 0x100 != 0).then(|| (DisplaySettings::from_flags(page[14] as u8), page[13]))
+}
+
+pub fn set_display_settings(link: &mut dyn ReportLink, settings: DisplaySettings) -> Result<(), LcdError> {
+    let packet = stream_request(REQUEST_DISPLAY, settings.flags());
+    match request(link, &packet, |r| r[2] == 1 || r[3] == REQUEST_DISPLAY)? {
+        Some(r) if r[2] == 0 => Ok(()),
+        Some(_) => Err(LcdError::Panel("its firmware has no display settings".into())),
+        None => Err(no_answer("for the display settings")),
+    }
 }
 
 pub fn packet_state() -> Report {
@@ -459,6 +494,15 @@ pub fn describe_diagnostics(pages: &[[u32; 15]; DIAGNOSTIC_PAGES as usize]) -> S
     line("forced swaps", format!("{}{}", c[9], if c[9] == 0 { "" } else { " (should be 0: these can tear)" }));
     line("lost events", c[10].to_string());
     line("lost replies", c[12].to_string());
+    match display_settings(c) {
+        Some((settings, underruns)) => {
+            let note = if underruns == 0 { "" } else { " refreshes with a disturbed picture" };
+            line("display underruns", format!("{underruns}{note}"));
+            line("display goes first", if settings.priority { "yes" } else { "no" }.into());
+            line("slow display clock", if settings.slow_clock { "yes" } else { "no" }.into());
+        }
+        None => line("display underruns", "not counted by this firmware".into()),
+    }
 
     lines.push(format!("\nTimes{:<25}{:>8}{:>12}{:>12}{:>12}", "", "count", "min", "average", "max"));
     let names = [
@@ -619,6 +663,18 @@ mod tests {
         for part in ["321", "20.0 MB", "900 us", "9.5 ms", "20.0 MB/s", "600.00 MHz", "high speed", "29.78 Hz"] {
             assert!(text.contains(part), "{part} is not in\n{text}");
         }
+
+        assert!(text.contains("not counted"));
+        (pages[0][13], pages[0][14]) = (7, 0x102);
+        let text = describe_diagnostics(&pages);
+        assert!(text.contains("7 refreshes with a disturbed picture"), "{text}");
+        let slow = DisplaySettings { priority: false, slow_clock: true };
+        assert_eq!(display_settings(&pages[0]), Some((slow, 7)));
+
+        let mut script = Script::new([Some(vec![0xec, 0x7e, 0, 5, 2])]);
+        set_display_settings(&mut script, slow).unwrap();
+        assert_eq!(script.requests[0][..4], [0xec, 0x7e, 5, 2]);
+        assert!(set_display_settings(&mut Script::new([Some(vec![0xec, 0x7e, 2, 5])]), slow).is_err());
 
         let mut answer = vec![0xec, 0x7e, 0, 1, 4];
         answer.extend(600_000_000u32.to_le_bytes());
