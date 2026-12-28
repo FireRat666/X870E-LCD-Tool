@@ -106,7 +106,7 @@ sudo install -Dm755 target/release/x870e-lcd-flash /usr/local/bin/
 
 ## Device Permissions (Udev Rules)
 
-To control the LCD panel and upload images without needing `sudo`, install the included udev rule:
+To control the LCD panel, upload images and animations, and stream without needing `sudo`, install the included udev rule. Only flashing firmware still needs `sudo`:
 
 ```bash
 sudo rm -f /etc/udev/rules.d/99-x870e-lcd.rules   # from older versions
@@ -449,7 +449,7 @@ The tool is only for the **ROG Crosshair X870E Extreme**. It asks which motherbo
    ```bash
    sudo ./target/release/x870e-lcd-flash ALDR4-S7R7-patched-0109.bin
    ```
-   `sudo` is the safe choice: older udev rules of this project cover the normal mode only, not the Update Mode. The current ones cover both.
+   Replacing the firmware always needs `sudo`; the tool stops before it sends anything without it. The udev rule leaves out the Update Mode on purpose.
 
 3. **If flashing fails in the middle**: **leave the power on**, do not shut down, restart or suspend. The panel is not restarted and should still be in Update Mode. Run the tool again:
    ```bash

@@ -47,6 +47,9 @@ WARNING: this is custom firmware. The checks found no reason why it cannot start
 cannot prove that it starts. If it does not start and does not reach Update Mode by itself,
 USB cannot repair the panel, and the motherboard may have to go back to ASUS.";
 
+/// Known before anything is sent: the panel would go into Update Mode, which only root can open.
+const NEEDS_ROOT: &str = "Replacing the firmware needs root: run the same command with sudo. Nothing was sent";
+
 const WRITTEN: &str = "Stopped. The image is completely written, the panel starts it now.";
 
 #[derive(Parser, Debug)]
@@ -213,6 +216,17 @@ fn handle_ctrl_c(guard: Arc<Guard>) -> Result<()> {
     .context("cannot handle Ctrl-C")
 }
 
+#[cfg(unix)]
+fn is_root() -> bool {
+    // SAFETY: geteuid has no conditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    true
+}
+
 /// Main entry point for the x870e-lcd-flash CLI utility.
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -230,6 +244,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    ensure!(is_root(), NEEDS_ROOT);
     let guard = Arc::new(Guard::new());
     handle_ctrl_c(guard.clone())?;
     run(&cli, &job, &UsbBus::new()?, &Terminal, &guard)

@@ -50,8 +50,7 @@ const NOTHING_ERASED: &str = "\
 Stopped before the erase command, the firmware of the panel was not changed.
 If the panel is in Update Mode (0b05:1c82), leave the power on and run this tool again with
 --no-reboot.
-If the reason is a missing permission, run it as root, or install the current udev rules of this
-project: older ones do not cover the Update Mode";
+If the reason is a missing permission, run it as root (sudo)";
 
 /// What is on the bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
