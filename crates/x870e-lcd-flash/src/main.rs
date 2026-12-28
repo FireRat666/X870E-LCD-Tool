@@ -88,9 +88,10 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     stock: Option<PathBuf>,
 
-    /// Flash custom firmware without testing afterwards that a crash ends in Update Mode
-    #[arg(long)]
-    skip_recovery_test: bool,
+    /// Also test that custom firmware which crashes ends in Update Mode: flash it, crash it on
+    /// purpose, and flash it again. Once for each panel is enough
+    #[arg(long, requires = "allow_custom")]
+    recovery_test: bool,
 }
 
 /// The images, all checked before anything is sent.
@@ -98,7 +99,7 @@ struct Job {
     image: Image,
     stock: Option<Image>,
     /// Flash, crash on purpose, flash again
-    guided: bool,
+    recovery_test: bool,
 }
 
 impl Job {
@@ -116,14 +117,23 @@ impl Job {
             "Custom firmware needs --stock FILE with the official firmware 0109 (ALDR4-S7R7-0109.bin), \
              so that the way back is at hand. Nothing was sent"
         );
-        let guided = image.kind == (Kind::Custom { recovery: true }) && !cli.skip_recovery_test;
-        Ok(Self { image, stock, guided })
+        ensure!(
+            !cli.recovery_test || image.kind == (Kind::Custom { recovery: true }),
+            "--recovery-test needs custom firmware with the recovery marker. Nothing was sent"
+        );
+        Ok(Self { image, stock, recovery_test: cli.recovery_test })
+    }
+
+    /// The stock image, when the image is custom firmware with the recovery marker
+    fn way_back(&self) -> Option<&Image> {
+        self.stock.as_ref().filter(|_| self.image.kind == Kind::Custom { recovery: true })
     }
 
     fn plan(&self) -> String {
-        match &self.stock {
-            Some(stock) if self.guided => guided::plan(&stock.name),
-            _ => "The image is flashed once. The recovery is NOT tested.".into(),
+        match self.way_back() {
+            Some(stock) if self.recovery_test => guided::plan(&stock.name),
+            Some(_) => guided::PLAN_ONCE.into(),
+            None => "The image is flashed once. It has NO recovery marker.".into(),
         }
     }
 }
@@ -152,9 +162,10 @@ fn run(cli: &Cli, job: &Job, bus: &dyn Bus, console: &dyn Console, guard: &Guard
     flash::find_panel(bus)?;
     confirm::confirm(console, &job.image, cli.board, &job.plan())?;
     reach_update_mode(cli, bus)?;
-    match &job.stock {
-        Some(stock) if job.guided => guided::first_flash(bus, console, guard, &job.image, stock),
-        _ => {
+    match job.way_back() {
+        Some(stock) if job.recovery_test => guided::test_recovery(bus, console, guard, &job.image, stock),
+        Some(stock) => guided::flash_once(bus, guard, &job.image, stock),
+        None => {
             flash::write_firmware(bus, &job.image.data, guard, WRITTEN)?;
             // Ctrl-C had to wait for the end of the write
             ensure!(!guard.stop_requested(), WRITTEN);
@@ -350,20 +361,17 @@ mod tests {
     }
 
     #[test]
-    fn only_images_with_the_marker_are_guided() {
+    fn the_recovery_is_tested_only_on_request() {
         let marked = Kind::Custom { recovery: true };
-        assert!(job(&cli(&[]), marked).guided);
-        assert!(!job(&cli(&["--skip-recovery-test"]), marked).guided);
-        assert!(!job(&cli(&[]), Kind::Custom { recovery: false }).guided);
-        assert!(!job(&cli(&[]), Kind::Stock).guided);
-        assert!(!job(&cli(&[]), Kind::Patched).guided);
-
-        // Without the test it is a flash like any other
-        let bus = MockBus::normal();
-        let console = MockConsole::new(&["EXTREME", "FLASH CUSTOM FIRMWARE AT MY OWN RISK"]);
-        go(&["--skip-recovery-test"], marked, &bus, &console).unwrap();
-        assert!(bus.sent() == sequence_before(&image(marked).data, true));
-        assert!(console.shown.borrow().contains("NOT tested"));
+        let test = ["--allow-custom", "--recovery-test"];
+        assert!(!job(&cli(&["--allow-custom"]), marked).recovery_test);
+        assert!(job(&cli(&["--allow-custom"]), marked).plan().contains("flashed once"));
+        assert!(job(&cli(&test), marked).recovery_test);
+        assert!(job(&cli(&test), marked).plan().contains("crash on purpose"));
+        for kind in [Kind::Custom { recovery: false }, Kind::Stock, Kind::Patched] {
+            let error = Job::new(&cli(&test), image(kind), Some(image(Kind::Stock))).err().unwrap();
+            assert!(error.to_string().contains("recovery marker"));
+        }
     }
 
     #[test]

@@ -233,7 +233,7 @@ fn stock() -> Image {
 }
 
 fn go_with(bus: &SimBus, answers: &[&'static str], guard: &Guard) -> Result<()> {
-    first_flash(bus, &MockConsole::new(answers), guard, &custom(), &stock())
+    test_recovery(bus, &MockConsole::new(answers), guard, &custom(), &stock())
 }
 
 fn go(bus: &SimBus, answers: &[&'static str]) -> Result<()> {
@@ -242,6 +242,19 @@ fn go(bus: &SimBus, answers: &[&'static str]) -> Result<()> {
 
 fn error(bus: &SimBus) -> String {
     format!("{:#}", go(bus, &[]).unwrap_err())
+}
+
+#[test]
+fn normally_the_image_is_flashed_once_and_never_crashed() {
+    let bus = SimBus::new(&[GOOD_START], TO_UPDATE);
+    flash_once(&bus, &Guard::new(), &custom(), &stock()).unwrap();
+    assert_eq!(bus.flashed(), ["custom"]);
+    assert_eq!(bus.crash_requests(), 0);
+    assert!(bus.0.borrow().now < seconds(30), "no long wait after the start");
+
+    let bus = SimBus::new(&[CRASH_TO_UPDATE], TO_UPDATE);
+    let error = flash_once(&bus, &Guard::new(), &custom(), &stock()).unwrap_err().to_string();
+    assert!(error.contains("FAILED ITS TRIAL"), "{error}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
-//! The first flash of a custom firmware: proves on this very panel that a firmware which
-//! crashes ends in Update Mode, with the image that is to stay.
+//! Flashes custom firmware that has the recovery marker. With `--recovery-test` it also proves
+//! on this very panel that a firmware which crashes ends in Update Mode, with the image that
+//! is to stay.
 //!
 //! Such a firmware is on trial after each flash. Its first instructions leave the request
 //! for Update Mode, and only after 60 s of working USB is it taken back. A crash on purpose
@@ -37,7 +38,12 @@ const PROVEN_NOT_SETTLED: &str = "\
 Stopped. The recovery is proven on this panel and the custom firmware is completely written.
 Leave PC and panel alone for two minutes, so that the firmware can finish its trial.";
 
-/// Shown before the confirmation.
+/// The usual way, shown before the confirmation.
+pub const PLAN_ONCE: &str = "\
+The image is flashed once, and the panel starts it. Stop other programs that use the panel
+first, and leave the power on. (--recovery-test also tests that a crash ends in Update Mode.)";
+
+/// The recovery test, shown before the confirmation.
 pub fn plan(stock: &str) -> String {
     format!(
         "What will happen (stop other programs that use the panel first, and leave the power on):\n\
@@ -127,9 +133,21 @@ fn look(bus: &dyn Bus) -> Result<Panel> {
     }
 }
 
-/// Flashes the image, which is confirmed already, to a panel in Update Mode, and tests the
-/// recovery with it.
-pub fn first_flash(bus: &dyn Bus, console: &dyn Console, guard: &Guard, image: &Image, stock: &Image) -> Result<()> {
+/// Flashes the image, which is confirmed already, to a panel in Update Mode, and waits until
+/// it starts.
+pub fn flash_once(bus: &dyn Bus, guard: &Guard, image: &Image, stock: &Image) -> Result<()> {
+    write(bus, guard, image, crate::WRITTEN)?;
+    wait_for_start(bus, stock)?;
+    say!(
+        "\nDONE. {} is running.\n\
+         Leave PC and panel on for two minutes: a restart in the first minute ends in Update Mode.",
+        image.version
+    );
+    Ok(())
+}
+
+/// Like `flash_once`, but tests the recovery with the image and then flashes it again.
+pub fn test_recovery(bus: &dyn Bus, console: &dyn Console, guard: &Guard, image: &Image, stock: &Image) -> Result<()> {
     say!("\n=== Step 1 of 4: first flash ===");
     write(bus, guard, image, NOT_TESTED)?;
     wait_for_start(bus, stock)?;
