@@ -238,7 +238,8 @@ continues after an error and checks the checksum:
 ./target/release/x870e-lcd backup-flash --output ~/lcd-backup/preload.bin
 ./target/release/x870e-lcd assets extract ALDR4-S7R7-0109.bin --preload ~/lcd-backup/preload.bin
 ```
-The copy belongs to ASUS: keep it to yourself. The command refuses to write into a git repository.
+In the GUI, the **Assets** tab has the same: **Copy from the panel...**, then choose your firmware file and
+press **Extract**. The copy belongs to ASUS: keep it to yourself. The command refuses to write into a git repository.
 
 ### 8. Your Own Animations
 Needs the custom firmware built with `ANIM=1`, which only exists for the X870E Extreme. ASUS's firmware

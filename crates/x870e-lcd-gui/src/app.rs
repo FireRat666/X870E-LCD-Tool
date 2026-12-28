@@ -341,7 +341,7 @@ impl App {
     /// Why something that needs the panel cannot be done now.
     pub fn blocked(&self) -> Option<&'static str> {
         match self.connection {
-            Connection::Connected(_) if self.busy => Some("Wait until the upload or erase is done"),
+            Connection::Connected(_) if self.busy => Some("Wait until the panel has finished the last job"),
             Connection::Connected(_) => None,
             Connection::Connecting => Some("Connecting to the panel..."),
             Connection::Disconnected(_) => Some("The panel is not connected: press Reconnect at the top"),
@@ -572,6 +572,12 @@ impl App {
                     self.progress = None;
                     self.fail(error);
                 }
+                Event::PreloadCopied(path) => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.say(format!("The preload image is in {}, and its checksum is right.", path.display()));
+                    self.preload_path = Some(path);
+                }
                 Event::Uploaded { slot, picture } => {
                     self.busy = false;
                     self.progress = None;
@@ -650,6 +656,13 @@ impl App {
             }
             WindowEvent::FirmwarePicked(path) => self.firmware_path = Some(path),
             WindowEvent::PreloadPicked(path) => self.preload_path = Some(path),
+            WindowEvent::PreloadTargetPicked(path) => match self.blocked() {
+                Some(reason) => self.fail(reason),
+                None => {
+                    self.start_job("Copying the preload image...".into());
+                    self.send(Command::CopyPreload(path));
+                }
+            },
             WindowEvent::MbManagerPicked(path) => self.mb_manager_path = Some(path),
             WindowEvent::OwnPicked(path) => self.open_own(path),
             WindowEvent::OwnLoaded { path, file } => self.own_loaded(path, file),

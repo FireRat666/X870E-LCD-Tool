@@ -462,10 +462,13 @@ impl App {
                 if self.preload_path.is_some() && button(ui, "Remove", None) {
                     self.preload_path = None;
                 }
+                let blocked = if self.demo { Some("Not in the demo") } else { self.blocked() };
+                if button(ui, "Copy from the panel...", blocked) {
+                    self.events.run(pick_preload_target);
+                }
             });
             hint(ui, "Optional: the separate 56 MB image with the animations, wallpapers and theme backgrounds. \
-                      \
-                      With the custom firmware, \"x870e-lcd backup-flash\" copies it from the panel.");
+                      The custom firmware (built with FLASH_READ=1) can copy it from the panel to a new file. This only reads.");
             row(ui, "ASUS MB Manager", |ui| {
                 file_choice(ui, self.mb_manager_path.as_deref(), || {
                     self.events.run(|| pick("MB Manager", &["zip", "exe"], WindowEvent::MbManagerPicked));
@@ -501,6 +504,10 @@ impl App {
                 }
                 if self.extracting {
                     ui.spinner();
+                }
+                // Not only when the mouse is over the button
+                if let Some(reason) = blocked {
+                    note(ui, reason, style::AMBER);
                 }
             });
             hint(ui, "The extracted assets belong to ASUS. They stay on this computer; do not share them.");
@@ -552,6 +559,11 @@ impl App {
 fn pick(kind: &str, extensions: &[&str], event: fn(std::path::PathBuf) -> WindowEvent) -> WindowEvent {
     let dialog = rfd::FileDialog::new().add_filter(kind, extensions).add_filter("All files", &["*"]);
     dialog.pick_file().map_or(WindowEvent::Nothing(None), event)
+}
+
+fn pick_preload_target() -> WindowEvent {
+    let dialog = rfd::FileDialog::new().add_filter("Preload image", &["bin"]).set_file_name("preload.bin");
+    dialog.save_file().map_or(WindowEvent::Nothing(None), WindowEvent::PreloadTargetPicked)
 }
 
 fn file_choice(ui: &mut Ui, path: Option<&std::path::Path>, choose: impl FnOnce()) {

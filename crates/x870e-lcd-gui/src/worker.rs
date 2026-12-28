@@ -13,6 +13,7 @@ use x870e_lcd_assets::{AssetPack, Skin};
 use x870e_lcd_core::animation::{AnimationError, Animations, Capabilities, FileKind, Slot, State, Step, Storage};
 use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_model::PanelModel;
+use x870e_lcd_core::flash_backup::{backup_preload, Progress};
 use x870e_lcd_core::jpeg_stream::PanelLink;
 use x870e_lcd_core::{
     check_feature, encode_to_jpeg, DisplayMode, DisplayOptions, Feature, HardwareMonitor, HwLayout, LcdDevice,
@@ -33,6 +34,8 @@ pub enum Command {
     Telemetry(Vec<(String, String)>),
     Upload(Upload),
     Erase(u8),
+    /// Copy the preload image from the panel to this new file.
+    CopyPreload(std::path::PathBuf),
     /// The flag cancels it.
     Animation(AnimationJob, Arc<AtomicBool>),
 }
@@ -98,6 +101,7 @@ pub enum Event {
     Uploaded { slot: u8, picture: Arc<RgbImage> },
     Erased { slot: u8 },
     JobFailed(String),
+    PreloadCopied(std::path::PathBuf),
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
     /// A job of the animations is over. `warning`: what went wrong on this computer.
@@ -115,6 +119,8 @@ pub enum WindowEvent {
     CropPreview { of: Arc<DynamicImage>, image: egui::ColorImage, kilobytes: usize },
     FirmwarePicked(std::path::PathBuf),
     PreloadPicked(std::path::PathBuf),
+    /// The new file for the panel's preload image
+    PreloadTargetPicked(std::path::PathBuf),
     MbManagerPicked(std::path::PathBuf),
     OwnPicked(std::path::PathBuf),
     OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
@@ -184,6 +190,7 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
                 events.send(Event::Uploaded { slot, picture });
             }
             Command::Erase(slot) => events.send(Event::Erased { slot }),
+            Command::CopyPreload(_) => events.send(Event::JobFailed("The demo has no preload image.".into())),
             Command::Animation(job, cancel) => {
                 if let Err(e) = run_animation(model, &mut panel, job, &cancel, events, None) {
                     events.send(Event::JobFailed(e.to_string()));
@@ -215,7 +222,10 @@ fn run_device(rx: &Receiver<Command>, events: &Events) {
             }
             continue;
         }
-        let is_job = matches!(command, Command::Upload(_) | Command::Erase(_) | Command::Animation(..));
+        let is_job = matches!(
+            command,
+            Command::Upload(_) | Command::Erase(_) | Command::CopyPreload(_) | Command::Animation(..)
+        );
         let Some(panel) = &mut device else {
             if is_job {
                 events.send(Event::JobFailed("The panel is not connected.".to_string()));
@@ -250,6 +260,19 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
                 }
                 Ok(()) => Ok(()),
             }
+        }
+        Command::CopyPreload(target) => {
+            check_feature(panel.model(), Feature::FlashBackup)?;
+            match backup_preload(panel, &target, &mut |progress| {
+                if let Some(text) = backup_progress(progress) {
+                    events.send(Event::Progress(text));
+                }
+            }) {
+                Ok(()) => events.send(Event::PreloadCopied(target)),
+                Err(e @ (LcdError::Hid(_) | LcdError::Usb(_))) => return Err(e),
+                Err(e) => events.send(Event::JobFailed(format!("The preload image was not copied: {e}"))),
+            }
+            Ok(())
         }
         Command::Connect => Ok(()),
         Command::DisplayOptions { brightness, standby } => panel.set_display_options(brightness, standby),
@@ -291,6 +314,17 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
             Ok(())
         }
     }
+}
+
+/// About one text per megabyte
+fn backup_progress(progress: Progress) -> Option<String> {
+    let (text, done, total) = match progress {
+        Progress::Resumed(done) => return Some(format!("Continuing an earlier copy at {} MB...", done / 1_000_000)),
+        Progress::Read { done, total } => ("Copying the preload image", done, total),
+        Progress::Comparing { done, total } => ("Reading it again to compare", done, total),
+    };
+    (done % 0x10_0000 == 0 || done == total)
+        .then(|| format!("{text}: {} %", u64::from(done) * 100 / u64::from(total)))
 }
 
 /// Does a job of the animations on the panel or on the model of the demo. `keep` remembers
@@ -658,6 +692,16 @@ mod tests {
         let (info, done) = job(&mut PanelModel::new(|m| m.silent = Some(0xf1)), AnimationJob::Look, None);
         assert!(info.unwrap().is_err());
         assert!(done.is_none());
+    }
+
+    #[test]
+    fn the_copy_tells_its_progress_now_and_then() {
+        let total = 0x380_0000;
+        let read = |done| backup_progress(Progress::Read { done, total });
+        assert_eq!(read(0x1_0000), None);
+        assert_eq!(read(0x1c0_0000).unwrap(), "Copying the preload image: 50 %");
+        assert_eq!(read(total).unwrap(), "Copying the preload image: 100 %");
+        assert!(backup_progress(Progress::Resumed(5_000_000)).unwrap().contains("5 MB"));
     }
 
     #[test]
