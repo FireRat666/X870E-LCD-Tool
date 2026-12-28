@@ -51,17 +51,22 @@ pub struct Shown {
     pub slot: Slot,
     pub place: Place,
     /// `OwnState::number` when the job was given: another file can be chosen since then.
+    /// [`UNKNOWN_FILE`] if the preview did not have the file of the slot.
     pub file: u32,
 }
+
+/// Stands for a file on the panel that this window does not know. No file gets this number.
+pub const UNKNOWN_FILE: u32 = u32::MAX;
 
 /// The jobs of the tab for the user's own animations
 pub enum AnimationJob {
     /// Only ask what the panel can do and has
     Look,
-    Upload { slot: Slot, title: String, data: Arc<Vec<u8>>, place: Place, file: u32 },
+    Upload { slot: Slot, title: String, data: Arc<Vec<u8>>, place: Place, save: bool, file: u32 },
     Show { slot: Slot, place: Place, save: bool, file: u32 },
     BuiltInBackground { save: bool },
-    Power { running: Option<u8>, standby: Option<u8>, save: bool },
+    /// To save them, the panel shows them: `file` is that of the slots.
+    Power { running: Option<u8>, standby: Option<u8>, save: bool, file: u32 },
     Erase(Slot),
 }
 
@@ -95,8 +100,9 @@ pub enum Event {
     JobFailed(String),
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
-    /// A job of the animations is over. `shown`: what the panel shows now
-    AnimationDone { text: String, shown: Option<Shown> },
+    /// A job of the animations is over. `warning`: what went wrong on this computer.
+    /// `shown`: what the panel shows now, if the job changed that
+    AnimationDone { text: String, warning: Option<String>, shown: Option<Shown> },
     /// A file dialog or a decoder thread of the window is done.
     Window(WindowEvent),
 }
@@ -113,8 +119,8 @@ pub enum WindowEvent {
     OwnPicked(std::path::PathBuf),
     OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
     Converted(Result<crate::animations::OwnFile, Option<String>>),
-    /// This computer's copy of the file in the chosen slot
-    SlotLoaded(crate::animations::OwnFile),
+    /// This computer's copy of the file in a slot
+    SlotLoaded(Slot, crate::animations::OwnFile),
     Extracted(Result<x870e_lcd_assets::extract::Extracted, String>),
     /// `number`: that of the request, so that a late answer to an old one can be told
     SkinLoaded { number: u64, id: Option<String>, skin: Result<(Arc<Skin>, Vec<GalleryItem>), String> },
@@ -179,7 +185,7 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
             }
             Command::Erase(slot) => events.send(Event::Erased { slot }),
             Command::Animation(job, cancel) => {
-                if let Err(e) = run_animation(model, &mut panel, job, &cancel, events, false) {
+                if let Err(e) = run_animation(model, &mut panel, job, &cancel, events, None) {
                     events.send(Event::JobFailed(e.to_string()));
                 }
             }
@@ -236,7 +242,7 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
     match command {
         Command::Animation(job, cancel) => {
             let model = panel.model();
-            match run_animation(model, panel, job, &cancel, events, true) {
+            match run_animation(model, panel, job, &cancel, events, Some(remember)) {
                 Err(AnimationError::Link(e)) => Err(e),
                 Err(e) => {
                     events.send(Event::JobFailed(e.to_string()));
@@ -287,7 +293,7 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
     }
 }
 
-/// Does a job of the animations on the panel or on the model of the demo. `keep`: remember
+/// Does a job of the animations on the panel or on the model of the demo. `keep` remembers
 /// uploads on this computer.
 fn run_animation(
     model: LcdModel,
@@ -295,7 +301,7 @@ fn run_animation(
     job: AnimationJob,
     cancel: &AtomicBool,
     events: &Events,
-    keep: bool,
+    keep: Option<Keep>,
 ) -> Result<(), AnimationError> {
     let connected = check_feature(model, Feature::Animations)
         .map_err(AnimationError::from)
@@ -314,38 +320,65 @@ fn run_animation(
         events.send(Event::Progress(step.to_string()));
         !cancel.load(Ordering::Relaxed)
     };
-    let result = animation_job(&mut panel, job, &mut step, events, keep);
+    let look = matches!(job, AnimationJob::Look);
+    let result = animation_job(&mut panel, job, &mut step, keep);
     // Also after an error: a failed upload changes what is stored.
-    if let (Ok(state), Ok(storage)) = (panel.state(), panel.storage()) {
-        events.send(Event::AnimationInfo(Ok(AnimationInfo { capabilities: panel.capabilities, state, storage })));
+    let info = panel.state().and_then(|state| Ok((state, panel.storage()?)));
+    match info {
+        Ok((state, storage)) => {
+            let info = AnimationInfo { capabilities: panel.capabilities, state, storage };
+            events.send(Event::AnimationInfo(Ok(info)));
+        }
+        // The tab waits for this answer and offers to ask again.
+        Err(e) if look => {
+            events.send(Event::AnimationInfo(Err(e.to_string())));
+            if let AnimationError::Link(LcdError::Hid(_) | LcdError::Usb(_)) = e {
+                return Err(e);
+            }
+        }
+        Err(_) => {}
     }
-    if let Some((text, shown)) = result? {
-        events.send(Event::AnimationDone { text, shown });
+    if let Some(Done { text, warning, shown }) = result? {
+        events.send(Event::AnimationDone { text, warning, shown });
     }
     Ok(())
 }
 
-type Done = Option<(String, Option<Shown>)>;
+struct Done {
+    text: String,
+    warning: Option<String>,
+    shown: Option<Shown>,
+}
+
+/// What changed in a slot
+enum Change<'a> {
+    Stored { title: &'a str, data: &'a [u8] },
+    Erased,
+}
+
+/// Writes a change down on this computer.
+type Keep = fn(Slot, Change) -> std::io::Result<()>;
 
 fn animation_job(
     panel: &mut Animations,
     job: AnimationJob,
     step: &mut dyn FnMut(Step) -> bool,
-    events: &Events,
-    keep: bool,
-) -> Result<Done, AnimationError> {
+    keep: Option<Keep>,
+) -> Result<Option<Done>, AnimationError> {
     let saved = |save: bool| if save { ", and saved" } else { "" };
-    let done = match job {
+    let mut warning = None;
+    let mut remember = |slot: Slot, change: Change| {
+        if let Some(Err(e)) = keep.map(|keep| keep(slot, change)) {
+            warning = Some(format!("But the list on this computer cannot be saved: {e}"));
+        }
+    };
+    let (text, shown) = match job {
         AnimationJob::Look => return Ok(None),
-        AnimationJob::Upload { slot, title, data, place, file } => {
+        AnimationJob::Upload { slot, title, data, place, save, file } => {
             panel.upload(slot, &data, step)?;
-            if keep {
-                if let Err(e) = remember(slot, &title, &data) {
-                    events.send(Event::Failed(format!("The list of animations cannot be saved: {e}")));
-                }
-            }
-            show_animation(panel, slot, place, false, step)?;
-            (format!("Stored in {slot} and on the panel."), Some(Shown { slot, place, file }))
+            remember(slot, Change::Stored { title: &title, data: &data });
+            show_animation(panel, slot, place, save, step)?;
+            (format!("Stored in {slot} and on the panel{}.", saved(save)), Some(Shown { slot, place, file }))
         }
         AnimationJob::Show { slot, place, save, file } => {
             show_animation(panel, slot, place, save, step)?;
@@ -355,21 +388,20 @@ fn animation_job(
             panel.clear_background(save)?;
             (format!("The monitor has its built-in background again{}.", saved(save)), None)
         }
-        AnimationJob::Power { running, standby, save } => {
+        AnimationJob::Power { running, standby, save, file } => {
             panel.set_power(running, standby, save, step)?;
-            (format!("Used from the next start or change of the power state{}.", saved(save)), None)
+            // The last one that was shown before saving is still there.
+            let shown = standby.or(running).filter(|_| save);
+            let shown = shown.map(|n| Shown { slot: Slot::avi(n), place: Place::FullScreen, file });
+            (format!("Used from the next start or change of the power state{}.", saved(save)), shown)
         }
         AnimationJob::Erase(slot) => {
             panel.erase(slot)?;
-            if keep && slot.kind == FileKind::Avi {
-                if let Err(e) = AnimationCatalog::load().remove(slot.number) {
-                    events.send(Event::Failed(format!("The list of animations cannot be saved: {e}")));
-                }
-            }
+            remember(slot, Change::Erased);
             (format!("The {slot} is empty."), None)
         }
     };
-    Ok(Some(done))
+    Ok(Some(Done { text, warning, shown }))
 }
 
 fn show_animation(
@@ -385,10 +417,12 @@ fn show_animation(
     }
 }
 
-fn remember(slot: Slot, title: &str, data: &[u8]) -> std::io::Result<()> {
-    match slot.kind {
-        FileKind::Avi => AnimationCatalog::load().add(slot.number, title, data),
-        FileKind::Jpeg => {
+fn remember(slot: Slot, change: Change) -> std::io::Result<()> {
+    match (slot.kind, change) {
+        (FileKind::Avi, Change::Erased) => AnimationCatalog::load().remove(slot.number),
+        (FileKind::Jpeg, Change::Erased) => Ok(()),
+        (FileKind::Avi, Change::Stored { title, data }) => AnimationCatalog::load().add(slot.number, title, data),
+        (FileKind::Jpeg, Change::Stored { title, data }) => {
             let picture = image::load_from_memory(data).map_err(std::io::Error::other)?;
             SlotCatalog::load().add_slot(SlotEntry::new(slot.number, title, data.len()), &picture)
         }
@@ -544,6 +578,86 @@ mod tests {
         assert_eq!(sizes(0), ([208, 3], [621, 10]));
         assert_eq!(sizes(1), ([20, 30], [20, 30]));
         assert!(gallery[2].picture.is_err());
+    }
+
+    /// Does a job on a model and returns its answer about the panel and the end of the job.
+    fn job(
+        model: &mut PanelModel,
+        job: AnimationJob,
+        keep: Option<Keep>,
+    ) -> (Option<Result<AnimationInfo, String>>, Option<(Option<String>, Option<Shown>)>) {
+        let (events, rx) = Events::new(&egui::Context::default());
+        run_animation(LcdModel::Extreme, model, job, &AtomicBool::new(false), &events, keep).unwrap();
+        let (mut info, mut done) = (None, None);
+        for event in rx.try_iter() {
+            match event {
+                Event::AnimationInfo(answer) => info = Some(answer),
+                Event::AnimationDone { warning, shown, .. } => done = Some((warning, shown)),
+                _ => {}
+            }
+        }
+        (info, done)
+    }
+
+    /// Made only once, because that takes a while
+    fn movie() -> Arc<Vec<u8>> {
+        static MOVIE: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+        MOVIE.get_or_init(|| crate::animations::OwnFile::made_up().unwrap().data).clone()
+    }
+
+    #[test]
+    fn an_upload_is_saved_only_as_background_and_warns_about_the_list() {
+        let upload = |place, save| AnimationJob::Upload {
+            slot: Slot::avi(2),
+            title: "a".into(),
+            data: movie(),
+            place,
+            save,
+            file: 7,
+        };
+        let behind = Place::Behind(HwLayout::Triple, 2);
+        for (place, save, saved) in [(behind, true, true), (behind, false, false), (Place::FullScreen, false, false)] {
+            let mut model = PanelModel::new(|_| {});
+            let (_, done) = job(&mut model, upload(place, save), Some(|_, _| Err(std::io::Error::other("disk full"))));
+            let (warning, shown) = done.unwrap();
+            assert!(warning.unwrap().contains("disk full"));
+            assert_eq!(shown, Some(Shown { slot: Slot::avi(2), place, file: 7 }));
+            assert_eq!(model.saved.is_some(), saved);
+        }
+        // Never before the panel has shown it
+        let mut model = PanelModel::new(|m| m.undecodable = Some(Slot::avi(2)));
+        let (events, _rx) = Events::new(&egui::Context::default());
+        let cancel = AtomicBool::new(false);
+        assert!(run_animation(LcdModel::Extreme, &mut model, upload(behind, true), &cancel, &events, None).is_err());
+        assert_eq!(model.saved, None);
+    }
+
+    #[test]
+    fn a_saved_choice_for_the_power_tells_what_the_panel_shows() {
+        for (running, standby, save, shows) in [
+            (Some(1), Some(1), true, Some(1)),
+            (Some(1), Some(3), true, Some(3)),
+            (Some(1), None, false, None),
+            (None, None, true, None),
+        ] {
+            let mut model = PanelModel::new(|_| {});
+            for slot in [1, 3] {
+                *model.file(Slot::avi(slot)) = Some(movie().to_vec());
+            }
+            let (_, done) = job(&mut model, AnimationJob::Power { running, standby, save, file: 9 }, None);
+            let expected = shows.map(|n| Shown { slot: Slot::avi(n), place: Place::FullScreen, file: 9 });
+            assert_eq!(done.unwrap().1, expected);
+            assert_eq!(model.screen, shows.map_or([0x14, 0, 0], |n| [0x14, 1, n]));
+        }
+    }
+
+    #[test]
+    fn a_panel_that_does_not_tell_its_state_is_an_answer() {
+        let (info, _) = job(&mut PanelModel::new(|_| {}), AnimationJob::Look, None);
+        assert!(info.unwrap().is_ok());
+        let (info, done) = job(&mut PanelModel::new(|m| m.silent = Some(0xf1)), AnimationJob::Look, None);
+        assert!(info.unwrap().is_err());
+        assert!(done.is_none());
     }
 
     #[test]

@@ -340,14 +340,15 @@ pub fn write_firmware(bus: &dyn Bus, image: &[u8], guard: &Guard, note: &'static
     let link = prepare(bus).context(NOTHING_ERASED)?;
     let link = link.as_ref();
     guard.begin_write()?;
-    let result = write_and_restart(bus, link, image);
-    guard.end_write(if result.is_ok() { note } else { AFTER_ERASE });
+    let written = write_blocks(bus, link, image).context(AFTER_ERASE);
+    let failed = if written.is_ok() { DEVRST_FAILED } else { AFTER_ERASE };
+    let result = written.and_then(|()| restart(bus, link));
+    guard.end_write(if result.is_ok() { note } else { failed });
     result
 }
 
-fn write_and_restart(bus: &dyn Bus, link: &dyn Link, image: &[u8]) -> Result<()> {
-    write_blocks(bus, link, image).context(AFTER_ERASE)?;
-
+/// Only for a panel that has acknowledged every block.
+fn restart(bus: &dyn Bus, link: &dyn Link) -> Result<()> {
     say!("[5/5] DevRst (ec 2f)...");
     command(bus, link, &rep_devrst(), &[REPORT_ID, 0x2f, 0x00], Duration::from_secs(5))
         .context(DEVRST_FAILED)?;

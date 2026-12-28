@@ -4194,6 +4194,7 @@ dependencies = [
  "epaint_default_fonts",
  "flate2",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

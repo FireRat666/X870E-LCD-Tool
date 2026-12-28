@@ -341,7 +341,19 @@ pub fn check_avi(data: &[u8], limits: &Limits) -> Result<FileInfo, FileError> {
 
 /// Whether a stream header in the list `hdrl` is one of sound
 fn has_sound(list: &[u8]) -> bool {
-    list.windows(12).any(|w| &w[..4] == b"strh" && &w[8..] == b"auds")
+    let mut at = 4;
+    while at < list.len().saturating_sub(11) {
+        // The header is in a list for each stream: step into that, and over everything else.
+        if is(list, at, b"LIST") && is(list, at + 8, b"strl") {
+            at += 12;
+            continue;
+        }
+        if is(list, at, b"strh") && is(list, at + 8, b"auds") {
+            return true;
+        }
+        at = u32_at(list, at + 4).checked_next_multiple_of(2).map_or(usize::MAX, |n| n.saturating_add(at + 8));
+    }
+    false
 }
 
 fn be16(data: &[u8], at: usize) -> usize {
@@ -611,17 +623,25 @@ pub(crate) mod tests {
 
     #[test]
     fn sound_is_named() {
-        let mut data = avi();
-        let mut header = b"strh".to_vec();
-        header.extend(8u32.to_le_bytes());
-        header.extend(b"auds\0\0\0\0");
-        let added = header.len() as u32;
-        data.splice(88..88, header);
-        for at in [4, 16] {
-            let length = u32_at(&data, at) as u32 + added;
-            data[at..at + 4].copy_from_slice(&length.to_le_bytes());
+        let chunk = |name: &[u8], body: &[u8]| [name, &(body.len() as u32).to_le_bytes(), body].concat();
+        // Puts this into the list of headers
+        let with = |header: &[u8]| {
+            let mut data = avi();
+            data.splice(88..88, header.iter().copied());
+            for at in [4, 16] {
+                let length = (u32_at(&data, at) + header.len()) as u32;
+                data[at..at + 4].copy_from_slice(&length.to_le_bytes());
+            }
+            data
+        };
+        let sound = chunk(b"strh", b"auds\0\0\0\0");
+        let stream = chunk(b"LIST", &[b"strl", &sound[..]].concat());
+        for header in [&sound, &stream, &[chunk(b"JUNK", &[0; 6]), stream.clone()].concat()] {
+            assert_eq!(fails(&with(header)), FileError::Sound);
         }
-        assert_eq!(fails(&data), FileError::Sound);
+        // The same bytes inside of another chunk are no header.
+        assert!(check(&with(&chunk(b"JUNK", &sound)), &Limits::default()).is_ok());
+        assert!(check(&with(&chunk(b"JUNK", &stream)), &Limits::default()).is_ok());
     }
 
     #[test]

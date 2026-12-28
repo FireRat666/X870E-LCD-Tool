@@ -19,7 +19,7 @@ use crate::app::{App, View};
 use crate::crop::scaling;
 use crate::style::{self, button, hint, note, primary_button, row, section};
 use crate::tabs::{choice, shorten};
-use crate::worker::{AnimationInfo, AnimationJob, Command, Event, Place, WindowEvent};
+use crate::worker::{AnimationInfo, AnimationJob, Command, Event, Place, WindowEvent, UNKNOWN_FILE};
 
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const VIDEOS: [&str; 9] = ["avi", "mp4", "mkv", "webm", "mov", "m4v", "gif", "mpg", "ts"];
@@ -100,6 +100,8 @@ pub struct OwnState {
     pub source: Option<PathBuf>,
     pub problem: Option<String>,
     pub file: Option<OwnFile>,
+    /// The slot of the panel that has this file, as far as this window knows
+    pub file_slot: Option<Slot>,
     /// Counts the files, so that an old one is not taken for a new one
     pub number: u32,
     pub loading: bool,
@@ -115,7 +117,8 @@ pub struct OwnState {
     /// Ends the job that the panel does
     pub cancel_job: Arc<AtomicBool>,
 
-    /// Number of the file that the panel has behind its monitor, as far as this window knows
+    /// Number of the file that the panel has behind its monitor, or `UNKNOWN_FILE`. `None`: its
+    /// own background
     pub on_panel: Option<u32>,
     asked: bool,
     pub info: Option<Result<AnimationInfo, String>>,
@@ -133,6 +136,7 @@ impl OwnState {
             source: None,
             problem: None,
             file: None,
+            file_slot: None,
             number: 0,
             loading: false,
             behind: false,
@@ -179,6 +183,16 @@ impl OwnState {
             self.standby = new.state.choice.standby.is_some();
         }
         self.info = Some(info);
+    }
+
+    /// Another file is in the slot now, or none.
+    pub fn slot_changed(&mut self, slot: Slot) {
+        self.file_slot = self.file_slot.filter(|s| *s != slot);
+    }
+
+    /// The number of the preview's file if it is the one in this slot
+    fn number_in(&self, slot: Slot) -> u32 {
+        if self.file.is_some() && self.file_slot == Some(slot) { self.number } else { UNKNOWN_FILE }
     }
 
     pub fn reload_names(&mut self) {
@@ -243,6 +257,7 @@ impl App {
             self.own.slot.kind = file.info.kind;
         }
         self.own.number += 1;
+        self.own.file_slot = None;
         self.own.file = Some(file);
         self.look_again(self.own_view());
     }
@@ -284,7 +299,8 @@ impl App {
         let Some(file) = &self.own.file else { return };
         let (title, data) = (file.title.clone(), file.data.clone());
         let (slot, place, file) = (self.own.slot, self.place(), self.own.number);
-        self.animation_job("Uploading...", AnimationJob::Upload { slot, title, data, place, file });
+        let save = self.own.save && self.own.behind;
+        self.animation_job("Uploading...", AnimationJob::Upload { slot, title, data, place, save, file });
     }
 
     pub fn animations_tab(&mut self, ui: &mut Ui) {
@@ -464,7 +480,7 @@ impl App {
                 if button(ui, text, empty) {
                     let (place, save) = (self.place(), self.own.save && self.own.behind);
                     self.look_at(self.own_view());
-                    let file = self.own.number;
+                    let file = self.own.number_in(slot);
                     self.animation_job("Showing it...", AnimationJob::Show { slot, place, save, file });
                 }
                 let none = info.state.choice.background.is_none().then_some("The monitor uses its built-in background");
@@ -483,10 +499,11 @@ impl App {
                 let needed = self.own.running || self.own.standby;
                 let reason = reason.or((needed && !filled).then_some("The slot is empty"));
                 if button(ui, "Apply", blocked.or(reason)) {
-                    let slot = |on: bool| on.then_some(slot.number);
+                    let number = slot.number;
+                    let slot = |on: bool| on.then_some(number);
                     let (running, standby) = (slot(self.own.running), slot(self.own.standby));
-                    let save = self.own.save;
-                    self.animation_job("Setting it...", AnimationJob::Power { running, standby, save });
+                    let (save, file) = (self.own.save, self.own.number_in(Slot::avi(number)));
+                    self.animation_job("Setting it...", AnimationJob::Power { running, standby, save, file });
                 }
             });
             ui.checkbox(&mut self.own.save, "Also save these choices to the panel's flash, once it has shown the files");
@@ -517,7 +534,7 @@ impl App {
         };
         let limits = self.own.limits();
         self.events.run(move || match OwnFile::open_copy(&path, slot.kind, &limits) {
-            Ok(file) => WindowEvent::SlotLoaded(file),
+            Ok(file) => WindowEvent::SlotLoaded(slot, file),
             Err(_) => WindowEvent::Nothing(None),
         });
     }
@@ -536,6 +553,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Erase", self.blocked()) {
                         self.own.erase = None;
+                        self.own.slot_changed(slot);
                         match slot.kind {
                             FileKind::Avi => self.animation_job("Erasing...", AnimationJob::Erase(slot)),
                             // Also keeps the list of the images right
@@ -612,6 +630,7 @@ mod tests {
             title: "a".into(),
             data: file.data.clone(),
             place: Place::Behind(x870e_lcd_core::HwLayout::Triple, 2),
+            save: false,
             file: 7,
         };
         send(upload(1), true);
@@ -632,6 +651,22 @@ mod tests {
     }
 
     #[test]
+    fn only_the_file_of_the_slot_is_known() {
+        let mut own = OwnState::new(true);
+        (own.file, own.number) = (Some(OwnFile::made_up().unwrap()), 3);
+        assert_eq!(own.number_in(Slot::avi(2)), UNKNOWN_FILE, "a file of this computer");
+        own.file_slot = Some(Slot::avi(2));
+        assert_eq!((own.number_in(Slot::avi(2)), own.number_in(Slot::avi(4))), (3, UNKNOWN_FILE));
+        own.behind = true;
+        own.on_panel = Some(own.number_in(Slot::avi(2)));
+        assert!(!own.background_differs());
+        own.on_panel = Some(own.number_in(Slot::avi(4)));
+        assert!(own.background_differs());
+        own.slot_changed(Slot::avi(2));
+        assert_eq!(own.number_in(Slot::avi(2)), UNKNOWN_FILE);
+    }
+
+    #[test]
     fn the_copy_of_a_picture_can_be_sent_again() {
         let path = std::env::temp_dir().join(format!("x870e-copy-{}.jpg", std::process::id()));
         image::RgbImage::from_pixel(720, 1280, image::Rgb([200, 40, 90])).save(&path).unwrap();
@@ -648,7 +683,7 @@ mod tests {
         commands.send(Command::Animation(AnimationJob::Look, Arc::default())).unwrap();
         let error = until(&rx, |e| if let Event::AnimationInfo(i) = e { i.err() } else { None });
         assert!(error.contains("Glacial"), "{error}");
-        commands.send(Command::Animation(AnimationJob::Power { running: Some(1), standby: None, save: true }, Arc::default())).unwrap();
+        commands.send(Command::Animation(AnimationJob::Power { running: Some(1), standby: None, save: true, file: 1 }, Arc::default())).unwrap();
         until(&rx, |e| if let Event::JobFailed(e) = e { Some(e) } else { None });
     }
 }

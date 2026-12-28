@@ -450,14 +450,15 @@ impl<L: PanelLink> JpegTransport<L> {
     /// Frames that ended without an event. How they ended is not known.
     fn end_unreported(&mut self, ledger: &Ledger) {
         let before = self.in_flight.len();
-        self.in_flight.retain(|f| !ledger.has_ended(f.seq));
+        let next = self.next_seq;
+        self.in_flight.retain(|f| !ledger.has_ended(f.seq, next));
         let lost = before - self.in_flight.len();
         if lost > 0 {
             self.stuck = 0;
         }
         self.lost_events += lost as u64;
         self.rate.ended += lost as u32;
-        if self.newest == Newest::Unknown && self.newest_seq.is_some_and(|seq| ledger.has_ended(seq)) {
+        if self.newest == Newest::Unknown && self.newest_seq.is_some_and(|seq| ledger.has_ended(seq, next)) {
             // Perhaps it was shown, but sending it once more does no harm.
             self.newest = Newest::Lost;
         }

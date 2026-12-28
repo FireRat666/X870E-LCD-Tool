@@ -122,7 +122,9 @@ pub fn convert_picture(input: &Path, output: &Path, fit: FitMode, limits: &Limit
     let picture = image::open(input).map_err(|e| ConvertError::Picture(e.to_string()))?;
     let data = encode_to_jpeg(&process_image(&picture, fit), 92).map_err(|e| ConvertError::Picture(e.to_string()))?;
     let info = check(&data, limits)?;
-    fs::write(output, data).map_err(|e| ConvertError::Io(output.into(), e))?;
+    let part = Part::next_to(output)?;
+    fs::write(&part.0, data).map_err(|e| ConvertError::Io(part.0.clone(), e))?;
+    fs::rename(&part.0, output).map_err(|e| ConvertError::Io(output.into(), e))?;
     Ok(info)
 }
 
@@ -356,6 +358,25 @@ mod tests {
         let path = first.0.clone();
         drop(first);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_picture_replaces_the_output_only_when_it_is_complete() {
+        let dir = std::env::temp_dir().join(format!("x870e-picture-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.png"), dir.join("out.jpg"));
+        image::RgbImage::from_pixel(90, 160, image::Rgb([200, 40, 90])).save(&input).unwrap();
+        // A hard link shows that the old file itself is not written to.
+        fs::write(&output, "old").unwrap();
+        fs::hard_link(&output, dir.join("old")).unwrap();
+        let none = Limits { max_frame: 100, ..Limits::default() };
+        assert!(convert_picture(&input, &output, FitMode::Cover, &none).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+        convert_picture(&input, &output, FitMode::Cover, &Limits::default()).unwrap();
+        assert!(check(&fs::read(&output).unwrap(), &Limits::default()).is_ok());
+        assert_eq!(fs::read(dir.join("old")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "nothing unfinished is left");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

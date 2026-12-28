@@ -305,6 +305,7 @@ impl BitmapFont {
         let scale = PxScale { x, y };
         let bearing = fit_width.then_some(bearing);
         let mut glyphs = BTreeMap::new();
+        let mut budget = MAX_FONT_PIXELS;
         for code in (0x20..0x7F).chain(0xA0..0x180) {
             let Some(c) = char::from_u32(code) else { continue };
             if font.glyph_id(c).0 == 0 {
@@ -313,14 +314,14 @@ impl BitmapFont {
             let glyph = if c == ' ' && fit_width {
                 Glyph { advance: role.digit_advance as i32 / 2, ..Glyph::default() }
             } else {
-                rasterize(&font, &c.to_string(), scale, bearing)
+                rasterize(&font, &c.to_string(), scale, bearing, &mut budget)?
             };
             glyphs.insert(code, glyph);
         }
         let small = PxScale { x: x * UNIT_SCALE, y: y * UNIT_SCALE };
         for (code, text) in UNITS {
             let bearing = bearing.map(|b| b * UNIT_SCALE);
-            glyphs.insert(code, rasterize(&font, text, small, bearing));
+            glyphs.insert(code, rasterize(&font, text, small, bearing, &mut budget)?);
         }
         Ok(Self {
             height: role.height,
@@ -332,8 +333,15 @@ impl BitmapFont {
     }
 }
 
-/// Draws a short text as one glyph. `bearing`: replaces the font's own spacing.
-fn rasterize(font: &FontRef, text: &str, scale: PxScale, bearing: Option<f32>) -> Glyph {
+/// Draws a short text as one glyph. `bearing`: replaces the font's own spacing. `budget`: how
+/// many pixels the font may still draw.
+fn rasterize(
+    font: &FontRef,
+    text: &str,
+    scale: PxScale,
+    bearing: Option<f32>,
+    budget: &mut u64,
+) -> Result<Glyph> {
     let scaled = font.as_scaled(scale);
     let mut pen = 0.0f32;
     let mut parts = Vec::new();
@@ -348,6 +356,20 @@ fn rasterize(font: &FontRef, text: &str, scale: PxScale, bearing: Option<f32>) -
             _ => (0.0, scaled.h_advance(id)),
         };
         if let Some(o) = outline {
+            // Drawing needs memory for the whole outline, and a font can ask for any size.
+            let bounds = o.px_bounds();
+            let side = 0.0..=MAX_GLYPH_SIDE as f32;
+            if !side.contains(&bounds.width()) || !side.contains(&bounds.height()) {
+                return Err(AssetError::Font(format!(
+                    "the character {c:?} is drawn with {} x {} pixels, the limit is {MAX_GLYPH_SIDE}",
+                    bounds.width(),
+                    bounds.height()
+                )));
+            }
+            let pixels = bounds.width() as u64 * bounds.height() as u64;
+            *budget = budget.checked_sub(pixels).ok_or_else(|| {
+                AssetError::Font(format!("its characters need more than {MAX_FONT_PIXELS} pixels"))
+            })?;
             parts.push(((pen + offset).round() as i32, o));
         }
         pen += advance;
@@ -358,7 +380,7 @@ fn rasterize(font: &FontRef, text: &str, scale: PxScale, bearing: Option<f32>) -
     let right = edge(|b| b.max.x).map(|(x, v)| x + v).max().unwrap_or(0);
     let top = edge(|b| b.min.y).map(|(_, v)| v).min().unwrap_or(0);
     let bottom = edge(|b| b.max.y).map(|(_, v)| v).max().unwrap_or(0);
-    // A font can ask for any size; more than this is not text for this panel.
+    // Several characters side by side; more than this is not text for this panel.
     let side = |v: i32| (v.max(0) as u32).min(MAX_GLYPH_SIDE);
     glyph.width = side(right - left);
     glyph.height = side(bottom - top);
@@ -376,5 +398,23 @@ fn rasterize(font: &FontRef, text: &str, scale: PxScale, bearing: Option<f32>) -
             }
         });
     }
-    glyph
+    Ok(glyph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roles::FONT_ROLES;
+
+    #[test]
+    fn an_outline_that_would_need_too_much_memory_is_refused() {
+        let font = epaint_default_fonts::HACK_REGULAR;
+        assert!(BitmapFont::from_outline(font, &FONT_ROLES[0], false).is_ok());
+        // Each character is too large; all of them together are
+        for (cap_height, words) in [(5000, "is drawn with"), (600, "need more than")] {
+            let role = FontRole { cap_height, ..FONT_ROLES[0] };
+            let error = BitmapFont::from_outline(font, &role, false).unwrap_err().to_string();
+            assert!(error.contains(words), "{error}");
+        }
+    }
 }

@@ -5,7 +5,7 @@ use anyhow::ensure;
 
 use super::*;
 use crate::confirm::tests::{image, MockConsole};
-use crate::device::{Link, EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID, UPDATE_PRODUCT_ID};
+use crate::device::{Found, Link, Target, EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID, UPDATE_PRODUCT_ID};
 use crate::guard::Signal;
 use crate::image::Kind;
 
@@ -47,6 +47,9 @@ struct Sim {
     cannot_open: bool,
     /// The bus cannot be read in this time (ms after the last start)
     unreadable: Option<(u64, u64)>,
+    target: Target,
+    /// When what is on the bus is another panel at another port
+    other: fn(&Sim) -> bool,
 }
 
 #[derive(Clone)]
@@ -88,6 +91,8 @@ impl SimBus {
             glacial: false,
             cannot_open: false,
             unreadable: None,
+            target: Target::default(),
+            other: |_| false,
         })))
     }
 
@@ -119,15 +124,17 @@ impl Bus for SimBus {
         // Only while the image runs that was flashed again
         let second = sim.flashed.len() == 2;
         ensure!(!second || !sim.unreadable.is_some_and(|(a, b)| (a..b).contains(&running)), "cannot read");
+        let port = if (sim.other)(&sim) { "8-2" } else { "8-9" };
+        let found = |product, port: &str| Found { product, port: port.into() };
         let mut panels = match sim.mode {
             Gone => vec![],
-            Normal => vec![EXTREME_PRODUCT_ID],
-            Update => vec![UPDATE_PRODUCT_ID],
+            Normal => vec![found(EXTREME_PRODUCT_ID, port)],
+            Update => vec![found(UPDATE_PRODUCT_ID, port)],
         };
         if sim.glacial {
-            panels.push(GLACIAL_PRODUCT_ID);
+            panels.push(found(GLACIAL_PRODUCT_ID, "1-1"));
         }
-        Ok(panels)
+        Ok(sim.target.look(&panels))
     }
 
     fn open_normal(&self) -> Result<Box<dyn Link>> {
@@ -253,6 +260,24 @@ fn recovery_is_proven_and_the_image_flashed_again() {
 }
 
 #[test]
+fn another_panel_proves_nothing_and_is_not_flashed() {
+    // After the first flash, and in Update Mode after the crash
+    for (other, crashes) in [
+        ((|s| s.flashed.len() == 1) as fn(&Sim) -> bool, 0),
+        (|s| !s.crash_requests.is_empty(), 1),
+    ] {
+        let bus = SimBus::new(&[GOOD_START, GOOD_START], CRASH_TO_UPDATE).with(|s| s.other = other);
+        let error = error(&bus);
+        assert!(error.contains("did not appear") && error.contains("another panel"), "{error}");
+        assert_eq!((bus.flashed(), bus.crash_requests()), (vec!["custom"], crashes));
+    }
+    // While the panel is watched
+    let bus = SimBus::new(&[GOOD_START, GOOD_START], CRASH_TO_UPDATE)
+        .with(|s| s.other = |s| s.flashed.len() == 2 && s.now - s.last_start > seconds(30));
+    assert!(error(&bus).contains("did not appear"));
+}
+
+#[test]
 fn image_that_fails_its_trial_at_once() {
     let bus = SimBus::new(&[&[(300, Gone), (9000, Update)]], CRASH_TO_UPDATE);
     let error = error(&bus);
@@ -309,7 +334,7 @@ fn recovery_that_does_not_work() {
     for answer in ["", "y", "stock"] {
         let bus = SimBus::new(&[GOOD_START], CRASH_TO_NORMAL);
         let error = format!("{:#}", go(&bus, &[answer]).unwrap_err());
-        assert!(error.contains("does not work") && error.contains("x870e-lcd-flash stock.bin"));
+        assert!(error.contains("does not work") && error.contains(&command(&stock())));
         assert_eq!(bus.flashed(), ["custom"]);
         assert_eq!(bus.0.borrow().mode, Normal);
     }
@@ -373,9 +398,11 @@ fn commands_can_be_copied_with_any_path() {
     assert_eq!(shell_word("/a/ALDR4-S7R7-0109.bin"), "/a/ALDR4-S7R7-0109.bin");
     assert_eq!(shell_word("my files/it's $HOME.bin"), r"'my files/it'\''s $HOME.bin'");
     assert_eq!(shell_word("-x.bin"), "./-x.bin");
+    // Also when the program is not in the PATH
+    assert_eq!(program(), shell_word(std::env::current_exe().unwrap().to_str().unwrap()));
     let stock = Image { name: "a b.bin".into(), ..stock() };
-    assert!(repair(&stock).contains("x870e-lcd-flash 'a b.bin' --no-reboot"));
-    assert!(lost(&stock).contains("x870e-lcd-flash 'a b.bin' --catch"));
+    assert!(repair(&stock).contains(&format!("{} 'a b.bin' --no-reboot", program())));
+    assert!(lost(&stock).contains(&format!("{} 'a b.bin' --catch", program())));
 }
 
 #[test]

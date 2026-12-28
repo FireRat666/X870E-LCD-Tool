@@ -151,4 +151,8 @@ the picture is the opacity of the text, or its alpha channel if it has one.
 - `frames`: a directory of PNG or JPEG files, shown in the order of their names at `fps`
   (0.1 to 240) pictures per second.
 
+Everything of a pack that is kept in memory together can have up to 512 MB: fonts, pictures (4 bytes
+for each pixel), AVI files and the pictures of GIFs. What does not fit is reported, and the built-in
+assets take its place. The pictures of a `frames` animation do not count.
+
 Animations repeat.

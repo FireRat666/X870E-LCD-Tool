@@ -50,6 +50,10 @@ pub struct PanelModel {
     pub undecodable: Option<Slot>,
     /// So many loads find the storage busy. The panel tries again by itself.
     pub busy_loads: u32,
+    /// The answer to the opening of a file: an error, or `None` if it gets lost
+    pub open_result: Option<u8>,
+    /// This command gets no answer.
+    pub silent: Option<u8>,
     /// How many questions about the state come before it changes its screen
     pub late: u32,
     /// The USB connection ends after so many blocks.
@@ -89,6 +93,8 @@ impl PanelModel {
             longest_wait: Duration::ZERO,
             undecodable: None,
             busy_loads: 0,
+            open_result: Some(0),
+            silent: None,
             late: 1,
             unplug_after: None,
             choice: [0; 7],
@@ -263,6 +269,7 @@ impl PanelModel {
         self.report(&[0xec, 0x73, 0]);
         let Some(slot) = self.selected else { return self.report(&[0xee, 0x13, 6, operation]) };
         let result = match operation {
+            1 if self.open_result.is_some_and(|r| r != 0) => self.open_result.unwrap_or(0),
             1 => {
                 *self.file(slot) = None;
                 self.upload = Some(Upload { slot, announced: 0, data: Vec::new() });
@@ -277,12 +284,18 @@ impl PanelModel {
             }
             _ => 7,
         };
+        if operation == 1 && self.open_result.is_none() {
+            return;
+        }
         self.report(&[0xee, 0x13, result, operation]);
     }
 
     fn command(&mut self, r: &Report) {
         let length = r.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1);
         self.commands.push(r[1..length.max(1)].to_vec());
+        if self.silent == Some(r[1]) {
+            return;
+        }
         match r[1] {
             0x51 => {
                 let uploaded = r[2] == 0x14 && r[3] == 1;

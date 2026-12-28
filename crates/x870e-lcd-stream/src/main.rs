@@ -168,6 +168,7 @@ fn load_pack(name: Option<&str>) -> Result<Option<String>> {
     };
     let Some(id) = id else { return Ok(None) };
     pack::check_pack_id(&id)?;
+    pack::restore_moved_packs(&dir);
     let pack = AssetPack::open(&dir.join(&id)).with_context(|| format!("Asset pack \"{id}\""))?;
     let skin = Skin::from_pack(&pack);
     skin.problems.iter().for_each(|p| tracing::warn!("Asset pack \"{id}\": {p}"));

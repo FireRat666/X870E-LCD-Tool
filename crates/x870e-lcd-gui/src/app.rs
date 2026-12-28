@@ -575,6 +575,7 @@ impl App {
                 Event::Uploaded { slot, picture } => {
                     self.busy = false;
                     self.progress = None;
+                    self.own.slot_changed(Slot::jpeg(slot));
                     self.reload_catalog(slot);
                     self.pictures.insert(slot, Some(picture));
                     self.own.ask_again();
@@ -586,6 +587,7 @@ impl App {
                 Event::Erased { slot } => {
                     self.busy = false;
                     self.progress = None;
+                    self.own.slot_changed(Slot::jpeg(slot));
                     self.reload_catalog(slot);
                     self.own.ask_again();
                     self.set_live(false);
@@ -594,7 +596,7 @@ impl App {
                     self.say(format!("Slot {slot} is empty. The panel shows factory wallpaper 0."));
                 }
                 Event::AnimationInfo(info) => self.own.set_info(info),
-                Event::AnimationDone { text, shown } => {
+                Event::AnimationDone { text, warning, shown } => {
                     self.busy = false;
                     self.progress = None;
                     if !self.demo {
@@ -603,6 +605,9 @@ impl App {
                     }
                     if let Some(Shown { slot: Slot { kind: FileKind::Jpeg, number }, .. }) = shown {
                         self.reload_catalog(number);
+                    }
+                    if let Some(Shown { slot, .. }) = shown.filter(|s| s.file == self.own.number) {
+                        self.own.file_slot = Some(slot);
                     }
                     match shown {
                         Some(Shown { place: Place::Behind(layout, _), file, .. }) => {
@@ -622,7 +627,10 @@ impl App {
                         Some(Shown { place: Place::Behind(layout, theme), .. }) => Some(View::Monitor(layout, theme)),
                         None => self.on_panel,
                     };
-                    self.say(text);
+                    match warning {
+                        Some(warning) => self.fail(format!("{text} {warning}")),
+                        None => self.say(text),
+                    }
                 }
                 Event::Window(event) => self.handle_window_event(event, ctx),
             }
@@ -645,7 +653,10 @@ impl App {
             WindowEvent::MbManagerPicked(path) => self.mb_manager_path = Some(path),
             WindowEvent::OwnPicked(path) => self.open_own(path),
             WindowEvent::OwnLoaded { path, file } => self.own_loaded(path, file),
-            WindowEvent::SlotLoaded(file) => self.use_own(file),
+            WindowEvent::SlotLoaded(slot, file) => {
+                self.use_own(file);
+                self.own.file_slot = Some(slot);
+            }
             WindowEvent::Converted(result) => {
                 (self.own.converting, self.own.loading) = (false, false);
                 if !self.busy {

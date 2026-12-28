@@ -47,6 +47,7 @@ pub fn plan(stock: &str) -> String {
          \x20 3. The same image is flashed again, without a new question   flash + up to {} s\n\
          \x20 4. The panel is watched. Leave PC and panel alone            {} s\n\
          If the panel does not appear in step 1 or 2, the tool waits up to {} minutes.\n\
+         A panel at another USB port is never taken for this one.\n\
          If step 2 shows that the recovery does not work, the tool offers to flash\n\
          {stock}\n\
          Ctrl-C during a flash takes effect only when the flash is complete.",
@@ -230,7 +231,13 @@ fn wait_for_start(bus: &dyn Bus, stock: &Image) -> Result<()> {
 
 /// The command that flashes the stock file, ready to be copied into a shell.
 fn command(stock: &Image) -> String {
-    format!("x870e-lcd-flash {}", shell_word(&stock.name))
+    format!("{} {}", program(), shell_word(&stock.name))
+}
+
+/// This program as the shell finds it: it need not be in the PATH.
+fn program() -> String {
+    let path = std::env::current_exe().ok().filter(|path| path.exists());
+    path.map_or("x870e-lcd-flash".into(), |path| shell_word(&path.to_string_lossy()))
 }
 
 /// A path as one word for the shell, which is not taken for an option either.
@@ -254,7 +261,9 @@ fn lost(stock: &Image) -> String {
     format!(
         "The panel did not appear within {} minutes.\n\
          LEAVE THE POWER ON and let the tool go on waiting for it:\n  {} --catch\n\
-         If that does not find it either, look at the README, section Emergency Recovery",
+         If that does not find it either, look at the README, section Emergency Recovery.\n\
+         This run was only about the panel at the USB port where it began. If another panel is\n\
+         connected, remove that one first",
         LAST_CHANCE.as_secs() / 60,
         command(stock)
     )

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::firmware::{preload, Firmware};
 use crate::mb_manager;
-use crate::pack::{check_pack_id, AnimationEntry, FontEntry, Manifest, MANIFEST};
+use crate::pack::{check_pack_id, restore_moved_packs, AnimationEntry, FontEntry, Manifest, MANIFEST};
 use crate::{read_limited, AssetError, AssetPack, Result};
 
 const MAX_FIRMWARE: u64 = 64 * 1024 * 1024;
@@ -32,6 +32,7 @@ pub fn extract(
     overwrite: bool,
 ) -> Result<Extracted> {
     check_pack_id(id)?;
+    restore_moved_packs(packs_dir);
     let target = packs_dir.join(id);
     if target.exists() {
         if !overwrite {
@@ -88,6 +89,11 @@ fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
         return Err(AssetError::Pack(format!("{} already exists", target.display())));
     }
     AssetPack::open(target)?;
+    if exchange(work, target) {
+        let _ = std::fs::remove_dir_all(work);
+        return Ok(());
+    }
+    // In two steps. `restore_moved_packs` knows this name, in case that the first one is the last.
     let old = work.with_extension("old");
     std::fs::rename(target, &old).map_err(|e| io(target, e))?;
     if let Err(e) = std::fs::rename(work, target) {
@@ -98,6 +104,24 @@ fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
+}
+
+/// Lets two directories change places in a single step, so that the name of the pack always
+/// leads to a complete one. False if nothing was done: not every file system can do it.
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (Ok(a), Ok(b)) = (path(a), path(b)) else { return false };
+    // SAFETY: both are strings that end with 0 and live until the call returns.
+    let result =
+        unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) };
+    result == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exchange(_: &Path, _: &Path) -> bool {
+    false
 }
 
 fn io(path: &Path, source: std::io::Error) -> AssetError {
@@ -196,6 +220,14 @@ mod tests {
         publish(&work, &target, true).unwrap();
         assert_eq!(name(), "new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // The program ended between the two steps, once for a pack that is there again
+        std::fs::rename(&target, dir.join(".p.77.old")).unwrap();
+        pack(&dir.join(".q.r.77.old"), "older");
+        pack(&dir.join("q.r"), "newer");
+        assert_eq!(crate::list_packs(&dir).len(), 2);
+        assert_eq!(name(), "new");
+        assert_eq!(AssetPack::open(&dir.join("q.r")).unwrap().manifest.name, "newer");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

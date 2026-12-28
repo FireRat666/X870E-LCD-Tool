@@ -185,15 +185,12 @@ fn version(data: &[u8]) -> Result<String> {
     Ok(String::from_utf8_lossy(text).into_owned())
 }
 
-/// Looks for the marker in the code region: 4-byte aligned, filled up with zeros to 24 bytes.
+/// Looks for the marker, which must be completely in the code region: 4-byte aligned, filled up with zeros to 24 bytes.
 fn has_recovery_marker(data: &[u8]) -> bool {
     let mut field = [0u8; MARKER_FIELD];
     field[..RECOVERY_MARKER.len()].copy_from_slice(RECOVERY_MARKER);
-    data[VERSION.end..(CODE_END - IMAGE_BASE) as usize]
-        .chunks_exact(4)
-        .enumerate()
-        .filter(|(_, word)| *word == &field[..4])
-        .any(|(i, _)| data[VERSION.end + i * 4..].starts_with(&field))
+    let code = &data[VERSION.end..(CODE_END - IMAGE_BASE) as usize];
+    code.windows(MARKER_FIELD).step_by(4).any(|window| window == field)
 }
 
 #[cfg(test)]
@@ -345,10 +342,13 @@ pub mod tests {
         assert_eq!(image.kind, Kind::Custom { recovery: false });
 
         let marker = b"X870E-LCD-RESCUE-2\0\0\0\0\0\0";
+        let end = (CODE_END - IMAGE_BASE) as usize;
         // Not aligned; outside the code region; another version of the rescue feature
         for data in [
             without(&|d| d[0x2_0001..0x2_0019].copy_from_slice(marker)),
             without(&|d| d[0x50_0000..0x50_0018].copy_from_slice(marker)),
+            // Begins in the code region, but ends behind it
+            without(&|d| d[end - 20..end + 4].copy_from_slice(marker)),
             without(&|d| d[0x2_0000..0x2_0018].copy_from_slice(b"X870E-LCD-RESCUE-1\0\0\0\0\0\0")),
             without(&|d| d[0x2_0000..0x2_0018].copy_from_slice(b"X870E-LCD-RESCUE-20\0\0\0\0\0")),
         ] {

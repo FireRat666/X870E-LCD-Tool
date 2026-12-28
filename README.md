@@ -477,6 +477,8 @@ Before you start: stop all programs that use the panel (GUI, telemetry service, 
 3. The same image is flashed again, without a new question.
 4. The tool watches the panel for 75 s. Leave PC and panel alone for two minutes.
 
+All of this is about the panel at the USB port where the tool found it. Another panel is never taken for it, even if that is the only one after a restart.
+
 | The tool says | What it means |
 |---|---|
 | `RECOVERY PROVEN ON THIS PANEL` | An image that crashes during its trial can be repaired over USB. An image that the bootloader cannot even start is not covered |

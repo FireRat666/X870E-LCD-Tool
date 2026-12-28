@@ -167,6 +167,26 @@ fn a_cancelled_upload_leaves_no_file() {
 }
 
 #[test]
+fn a_file_that_may_be_open_is_closed_and_deleted() {
+    let old = Some(vec![1; 10_000]);
+    for (answer, operations) in [(Some(4), &[1][..]), (None, &[1, 0xff, 3])] {
+        let mut model = PanelModel::new(|m| m.open_result = answer);
+        *model.file(Slot::avi(6)) = old.clone();
+        let error = Animations::connect(&mut model).unwrap().upload(Slot::avi(6), &avi(), &mut go).unwrap_err();
+        match answer {
+            Some(_) => assert!(matches!(error, AnimationError::Storage { what: "open", code: 4 })),
+            None => assert!(matches!(error, AnimationError::Silent("open"))),
+        }
+        let sent: Vec<u8> = commands(&model, 0x73).iter().map(|c| c[1]).collect();
+        assert_eq!(sent, operations);
+        // What the panel refused to open is kept.
+        assert_eq!(*model.file(Slot::avi(6)), old.clone().filter(|_| answer.is_some()));
+        model.open_result = Some(0);
+        Animations::connect(&mut model).unwrap().upload(Slot::avi(6), &avi(), &mut go).unwrap();
+    }
+}
+
+#[test]
 fn an_unplugged_panel_is_an_error_of_the_link() {
     let mut model = PanelModel::new(|m| m.unplug_after = Some(2));
     let error = Animations::connect(&mut model).unwrap().upload(Slot::avi(0), &avi(), &mut go).unwrap_err();

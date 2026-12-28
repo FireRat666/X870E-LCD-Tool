@@ -154,8 +154,35 @@ pub enum Progress {
     /// Continues a copy that already has this many bytes.
     Resumed(u32),
     Read { done: u32, total: u32 },
-    /// The checksum was wrong, so everything is read again and compared.
+    /// Read again and compared: what an earlier call has left, or everything because the
+    /// checksum was wrong
     Comparing { done: u32, total: u32 },
+}
+
+/// Opens the unfinished copy, or creates it. Only a plain file with a single name is taken: the
+/// copy is written over what is there, and that must not be another file.
+fn open_part(path: &Path) -> Result<File, LcdError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let refused = |what: &str| LcdError::Panel(format!("{} is {what}. Remove it first", path.display()));
+    if path.is_symlink() {
+        return Err(refused("a link"));
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refused("not a file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(refused("a file with more than one name (hard links)"));
+    }
+    Ok(file)
 }
 
 /// Copies the preload image to `target` and checks its checksum. After an error the next
@@ -205,7 +232,7 @@ fn backup(
     let mut name = target.as_os_str().to_owned();
     name.push(".part");
     let part = PathBuf::from(name);
-    let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part)?;
+    let mut file = open_part(&part)?;
     drain_bulk(link)?;
 
     let mut block = vec![0; BLOCK];
@@ -225,6 +252,7 @@ fn backup(
         }
         progress(Progress::Resumed(done));
     }
+    let resumed = done;
     file.set_len(done.into())?;
     file.seek(SeekFrom::Start(done.into()))?;
     while done < size {
@@ -235,6 +263,8 @@ fn backup(
         progress(Progress::Read { done, total: size });
     }
 
+    // One equal block and the checksum do not prove that the rest came from this image.
+    compare(link, &mut file, resumed, progress)?;
     if !sum32_fits(&mut file)? {
         compare(link, &mut file, size, progress)?;
         if !sum32_fits(&mut file)? {
@@ -251,7 +281,7 @@ fn backup(
     })
 }
 
-/// Reads everything again. A block that differs is read a third time to decide.
+/// Reads the first `size` bytes again. A block that differs is read a third time to decide.
 fn compare(
     link: &mut dyn PanelLink,
     file: &mut File,
@@ -460,6 +490,41 @@ mod tests {
         assert_eq!(steps[0], Progress::Resumed(3 * BLOCK as u32));
         assert_eq!(panel.requested[..2], [2 * BLOCK as u32, 3 * BLOCK as u32]);
         assert!(std::fs::read(dir.file()).unwrap() == panel.flash);
+        assert_eq!(steps.last(), Some(&Progress::Comparing { done: 3 * BLOCK as u32, total: 3 * BLOCK as u32 }));
+        assert_eq!(panel.transfers, 1 + 3 + 3, "the last block, the missing ones, and the old ones again");
+    }
+
+    #[test]
+    fn blocks_of_an_older_image_are_not_kept() {
+        let (dir, mut panel) = (Dir::new("mixed"), Panel::new());
+        panel.unplugged_at = Some(4);
+        assert!(run(&mut panel, &dir.file()).0.is_err());
+        // Two words changed places: the checksum is the same, and so is the last block.
+        let mut panel = Panel::new();
+        let (first, second) = panel.flash.split_at_mut(BLOCK);
+        assert_ne!(first[..4], second[4..8]);
+        first[..4].swap_with_slice(&mut second[4..8]);
+        run(&mut panel, &dir.file()).0.unwrap();
+        assert!(std::fs::read(dir.file()).unwrap() == panel.flash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unfinished_copy_that_is_a_link_is_refused() {
+        let dir = Dir::new("links");
+        std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+        let (mine, part) = (dir.0.join("mine"), dir.0.join("sub/preload.bin.part"));
+        std::fs::write(&mine, "mine").unwrap();
+        for (link, words) in [
+            (std::os::unix::fs::symlink as fn(_, _) -> _, "a link"),
+            (|a: &PathBuf, b: &PathBuf| std::fs::hard_link(a, b), "hard links"),
+        ] {
+            link(&mine, &part).unwrap();
+            let error = run(&mut Panel::new(), &dir.file()).0.unwrap_err().to_string();
+            assert!(error.contains(words), "{error}");
+            assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+            std::fs::remove_file(&part).unwrap();
+        }
     }
 
     #[test]

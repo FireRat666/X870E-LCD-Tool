@@ -55,9 +55,14 @@ pub type Result<T> = std::result::Result<T, AssetError>;
 
 /// Reads a file of at most `limit` bytes.
 pub(crate) fn read_limited(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path);
+    read_open(file.map_err(|source| AssetError::Io { path: path.to_path_buf(), source })?, path, limit)
+}
+
+/// The same for an open file. `path` is only for the errors.
+pub(crate) fn read_open(file: std::fs::File, path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let io = |source| AssetError::Io { path: path.to_path_buf(), source };
-    let file = std::fs::File::open(path).map_err(io)?;
     let len = file.metadata().map_err(io)?.len();
     let mut data = Vec::new();
     // `take` also covers special files and files that grow while they are read.

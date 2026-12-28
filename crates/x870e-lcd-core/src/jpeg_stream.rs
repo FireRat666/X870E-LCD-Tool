@@ -192,8 +192,6 @@ pub enum Outcome {
 
 /// Most frames that can be accepted and not ended
 const MAX_OPEN: usize = 8;
-/// A `seq` must not be used again within this many frames.
-pub const SEQ_WINDOW: u16 = 64;
 
 /// Which frames had not ended at one moment. Every event and the state have it, so that a
 /// lost event is noticed.
@@ -223,9 +221,11 @@ impl Ledger {
     }
 
     /// Whether frame `seq`, which the panel accepted, had ended by then. False for a frame
-    /// that was announced later.
-    pub fn has_ended(&self, seq: u16) -> bool {
-        self.last.wrapping_sub(seq) < SEQ_WINDOW && !self.open().contains(&seq)
+    /// that was announced later. `next` is the number of the next announcement: numbers are
+    /// given in order, also to announcements that are refused, so the newest accepted frame is
+    /// `seq` or a later one exactly if its number is between the two.
+    pub fn has_ended(&self, seq: u16, next: u16) -> bool {
+        self.last.wrapping_sub(seq) < next.wrapping_sub(seq) && !self.open().contains(&seq)
     }
 }
 
@@ -566,9 +566,12 @@ mod tests {
         assert_eq!((state.waiting, state.free, state.events_lost, state.replies_lost), (3, 2, 7, 8));
         let ledger = state.ledger;
         assert_eq!((ledger.number, ledger.last, ledger.open()), (1, 2, &[0xffff, 2][..]));
-        assert!(ledger.has_ended(0xfffe) && ledger.has_ended(0) && ledger.has_ended(1));
-        assert!(!ledger.has_ended(0xffff) && !ledger.has_ended(2), "in the list");
-        assert!(!ledger.has_ended(3), "not accepted yet");
+        assert!(ledger.has_ended(0xfffe, 5) && ledger.has_ended(0, 5) && ledger.has_ended(1, 5));
+        assert!(!ledger.has_ended(0xffff, 5) && !ledger.has_ended(2, 5), "in the list");
+        assert!(!ledger.has_ended(3, 5), "not accepted yet");
+        assert!(ledger.has_ended(0xff00, 5), "many announcements were refused in between");
+        assert!(ledger.has_ended(1, 0x1000));
+        assert!(!ledger.has_ended(3, 0x1000), "the newest is of an earlier stream");
         assert!(is_after(1, 0xffff) && !is_after(0xffff, 1) && !is_after(1, 1));
     }
 

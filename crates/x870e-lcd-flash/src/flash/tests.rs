@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::*;
+use crate::guard::Signal;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sent {
@@ -341,7 +342,9 @@ fn no_restart_after_an_error() {
     ];
     for fail in all {
         let bus = MockBus::update().with(|w| w.fail = Some(fail));
-        let error = text(write_firmware(&bus, &small_image(), &Guard::new(), "written"));
+        let guard = Guard::new();
+        let error = text(write_firmware(&bus, &small_image(), &guard, "written"));
+        assert_eq!(guard.signal(), Signal::Exit(AFTER_ERASE));
         assert!(!bus.commands().contains(&0x2f), "{fail:?}");
         assert!(error.contains("LEAVE THE POWER ON") && error.contains("--no-reboot"), "{fail:?}: {error}");
         // Nothing more is sent after a failed block
@@ -367,7 +370,9 @@ fn error_before_the_erase_changes_nothing() {
 #[test]
 fn unconfirmed_restart_is_explained() {
     let bus = MockBus::update().with(|w| w.fail = Some(Fail::Silent(0x2f)));
-    let error = text(write_firmware(&bus, &small_image(), &Guard::new(), "written"));
+    let guard = Guard::new();
+    let error = text(write_firmware(&bus, &small_image(), &guard, "written"));
+    assert_eq!(guard.signal(), Signal::Exit(DEVRST_FAILED), "not that the image is incomplete");
     assert!(error.contains("every block acknowledged") && error.contains("--no-reboot"));
     assert_eq!(bus.commands().iter().filter(|&&c| c == 0x2f).count(), 1);
 }

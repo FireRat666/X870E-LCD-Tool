@@ -507,8 +507,13 @@ impl<'a> Animations<'a> {
         }
         let loads = self.state()?.loads;
         command(self.link, &packet_select(slot), "select the slot")?;
-        self.file_operation(FILE_OPEN, "open")?;
-        let sent = self.send(&data, step);
+        let sent = match self.file_operation(FILE_OPEN, "open") {
+            Ok(()) => self.send(&data, step),
+            // The panel says no: the file that was in the slot is still there.
+            Err(e @ AnimationError::Storage { .. }) => return Err(e),
+            // Perhaps it is open, and then the old file is gone.
+            Err(e) => Err(e),
+        };
         let closed = self.file_operation(FILE_CLOSE, "close");
         if let Err(e) = sent.and(closed) {
             // Best effort: the error that came first is the interesting one.

@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use image::DynamicImage;
 
-use x870e_lcd_assets::{extract::extract, list_packs, packs_dir, AssetPack, Skin};
+use x870e_lcd_assets::{extract::extract, list_packs, pack::restore_moved_packs, packs_dir, AssetPack, Skin};
 use x870e_lcd_core::flash_backup::{backup_preload, Progress};
 use x870e_lcd_core::{
     config_dir, encode_to_jpeg, process_image, DisplayMode, Feature, FitMode, HardwareMonitor, HwLayout, LcdDevice,
@@ -442,7 +442,7 @@ fn run_backup(output: &Path) -> Result<()> {
                 return;
             }
             Progress::Read { done, total } => ("Read", done, total),
-            Progress::Comparing { done, total } => ("Wrong checksum, reading again:", done, total),
+            Progress::Comparing { done, total } => ("Read again and compared", done, total),
         };
         // Every 16th block, about once per megabyte
         if done % 0x10_0000 == 0 || done == total {
@@ -506,6 +506,7 @@ fn run_assets(command: AssetCommands) -> Result<()> {
         }
 
         AssetCommands::Check { pack } => {
+            restore_moved_packs(&dir);
             let installed = dir.join(&pack);
             let pack = AssetPack::open(if installed.is_dir() { &installed } else { &pack })?;
             let problems = pack.problems();

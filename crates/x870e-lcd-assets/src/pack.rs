@@ -263,6 +263,22 @@ pub fn check_pack_id(id: &str) -> Result<()> {
     ok.then_some(()).ok_or(AssetError::Pack(text))
 }
 
+/// Gives packs their names back that were set aside while they were replaced, if that was
+/// interrupted: `.NAME.PROCESS.old`. One whose name is taken stays as it is.
+pub fn restore_moved_packs(packs_dir: &Path) {
+    for entry in std::fs::read_dir(packs_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".old")?.rsplit_once('.'));
+        let Some((id, process)) = id else { continue };
+        let target = packs_dir.join(id);
+        let ours = process.parse::<u32>().is_ok() && check_pack_id(id).is_ok();
+        if ours && !target.exists() && AssetPack::open(&entry.path()).is_ok() {
+            // Never replaces a pack: a directory with files is not overwritten.
+            let _ = std::fs::rename(entry.path(), target);
+        }
+    }
+}
+
 /// File next to the packs that holds the name of the selected one.
 fn selection_file(packs_dir: &Path) -> PathBuf {
     packs_dir.with_file_name("selected-pack")
@@ -300,6 +316,7 @@ pub struct PackInfo {
 
 /// All packs of the user, sorted by name.
 pub fn list_packs(dir: &Path) -> Vec<PackInfo> {
+    restore_moved_packs(dir);
     let mut packs: Vec<PackInfo> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

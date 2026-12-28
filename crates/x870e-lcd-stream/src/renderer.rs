@@ -647,14 +647,13 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
     fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, [0x00, 0x00, 0x00, 0xff]);
 
     let resized = if crop_fill {
-        // Crop & Fill: scale to cover entire 720x1280
-        let scale = ((WIDTH as f32) / orig_w as f32).max((HEIGHT as f32) / orig_h as f32);
-        let nw = ((orig_w as f32) * scale).round() as u32;
-        let nh = ((orig_h as f32) * scale).round() as u32;
-        let scaled = img.resize_exact(nw, nh, FilterType::Triangle);
-        let x = (nw.saturating_sub(WIDTH as u32)) / 2;
-        let y = (nh.saturating_sub(HEIGHT as u32)) / 2;
-        scaled.crop_imm(x, y, WIDTH as u32, HEIGHT as u32)
+        // Crop & Fill: cut out the largest part with the shape of the panel, then scale only
+        // that. The other way round a long thin picture would become gigabytes.
+        let (w, h) = (WIDTH as f64, HEIGHT as f64);
+        let part_w = (f64::from(orig_h) * w / h).round().clamp(1.0, f64::from(orig_w)) as u32;
+        let part_h = (f64::from(orig_w) * h / w).round().clamp(1.0, f64::from(orig_h)) as u32;
+        let part = img.crop_imm((orig_w - part_w) / 2, (orig_h - part_h) / 2, part_w, part_h);
+        part.resize_exact(WIDTH as u32, HEIGHT as u32, FilterType::Triangle)
     } else {
         // Fit & Letterbox: preserve aspect ratio
         img.resize(WIDTH as u32, HEIGHT as u32, FilterType::Triangle)
@@ -719,6 +718,20 @@ mod tests {
         render_dashboard(&data, &mut again);
         assert!(plain == again);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_is_cropped_before_it_is_enlarged() {
+        let mut buffer = vec![0u8; BUFFER_SIZE];
+        // Enlarged as a whole these would need 40 and 13 GB.
+        for (w, h) in [(8192, 1), (1, 8192)] {
+            image_to_bgra(&DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([1, 2, 3]))), &mut buffer, true);
+            assert!(buffer.chunks(4).all(|p| p == [3, 2, 1, 255]));
+        }
+        // The middle is shown, up to its edges.
+        let wide = image::RgbImage::from_fn(300, 160, |x, _| image::Rgb([if (105..195).contains(&x) { 9 } else { 200 }; 3]));
+        image_to_bgra(&DynamicImage::ImageRgb8(wide), &mut buffer, true);
+        assert!(buffer.chunks(4).all(|p| p == [9, 9, 9, 255]));
     }
 
     #[test]
