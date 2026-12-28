@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use image::DynamicImage;
 
-use x870e_lcd_assets::{extract::extract, list_packs, pack::restore_moved_packs, packs_dir, AssetPack, Skin};
+use x870e_lcd_assets::{extract::extract, list_packs, pack::{check_pack_id, restore_moved_packs}, packs_dir, AssetPack, Skin};
 use x870e_lcd_core::flash_backup::{backup_preload, Progress};
 use x870e_lcd_core::{
     config_dir, encode_to_jpeg, process_image, DisplayMode, Feature, FitMode, HardwareMonitor, HwLayout, LcdDevice,
@@ -507,8 +507,7 @@ fn run_assets(command: AssetCommands) -> Result<()> {
 
         AssetCommands::Check { pack } => {
             restore_moved_packs(&dir);
-            let installed = dir.join(&pack);
-            let pack = AssetPack::open(if installed.is_dir() { &installed } else { &pack })?;
+            let pack = AssetPack::open(&pack_path(&dir, pack))?;
             let skin = Skin::from_pack(&pack);
             let problems = all_problems(pack.problems(), &skin.problems);
             problems.iter().for_each(|p| println!("✗ {p}"));
@@ -518,6 +517,13 @@ fn run_assets(command: AssetCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where a pack is: an installed one if `pack` is the name of one, else the path itself.
+fn pack_path(dir: &Path, pack: PathBuf) -> PathBuf {
+    let name = pack.to_str().is_some_and(|name| check_pack_id(name).is_ok());
+    let installed = dir.join(&pack);
+    if name && installed.is_dir() { installed } else { pack }
 }
 
 /// What is wrong with single assets, and what goes wrong only when all are used together, such
@@ -534,6 +540,18 @@ fn all_problems(mut single: Vec<String>, together: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_name_means_an_installed_pack() {
+        let dir = std::env::temp_dir().join(format!("x870e-names-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("mine")).unwrap();
+        let path = |pack: &str| pack_path(&dir, pack.into());
+        assert_eq!(path("mine"), dir.join("mine"));
+        for other in [".", "./mine", "..", "mine/", "/mine", "elsewhere"] {
+            assert_eq!(path(other).as_os_str(), other);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn check_tells_every_problem_once() {

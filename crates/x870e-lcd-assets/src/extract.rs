@@ -80,6 +80,10 @@ pub fn extract(
 /// Moves the finished pack to its place. A pack that is there is kept until the new one
 /// has taken its place, and comes back if that fails.
 fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
+    // One program after the other, so that nobody takes the place of a pack that is only set aside,
+    // or restores it between the steps. Not every file system can lock.
+    let lock = target.parent().and_then(|dir| open_lock(dir).ok());
+    let _ = lock.as_ref().map(|file| file.lock());
     // It can have appeared since the extraction began.
     if !target.exists() {
         // Fails if a pack appears just now: a directory with files is never replaced.
@@ -97,12 +101,8 @@ fn publish(work: &Path, target: &Path, overwrite: bool) -> Result<()> {
 }
 
 /// In two steps. `restore_moved_packs` knows the name in between, in case that the first one is
-/// the last.
+/// the last. The caller has the lock.
 fn replace_in_steps(work: &Path, target: &Path) -> Result<()> {
-    // Keeps other programs and threads from restoring the old pack between the steps. Not every
-    // file system can lock.
-    let lock = target.parent().and_then(|dir| open_lock(dir).ok());
-    let _ = lock.as_ref().map(|file| file.lock());
     let old = work.with_extension("old");
     std::fs::rename(target, &old).map_err(|e| io(target, e))?;
     if let Err(e) = std::fs::rename(work, target) {
@@ -261,6 +261,48 @@ mod tests {
         replace_in_steps(&dir.join(".p.1.tmp"), &dir.join("p")).unwrap();
         assert_eq!(AssetPack::open(&dir.join("p")).unwrap().manifest.name, ".p.1.tmp");
         assert!(!dir.join(".p.1.old").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_pack_waits_for_the_program_that_set_the_old_one_aside() {
+        let dir = std::env::temp_dir().join(format!("x870e-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = |name: &str| {
+            create_dir(&dir.join(name)).unwrap();
+            write(&dir.join(name).join(MANIFEST), &json(&Manifest::new(name)).unwrap()).unwrap();
+        };
+        pack(".p.1.old");
+        pack(".p.2.tmp");
+        let lock = open_lock(&dir).unwrap();
+        lock.lock().unwrap();
+        let (work, target) = (dir.join(".p.2.tmp"), dir.join("p"));
+        let other = std::thread::spawn(move || publish(&work, &target, false));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The first program puts the old pack back: its place must still be free.
+        std::fs::rename(dir.join(".p.1.old"), dir.join("p")).unwrap();
+        drop(lock);
+        assert!(other.join().unwrap().is_err());
+        assert_eq!(AssetPack::open(&dir.join("p")).unwrap().manifest.name, ".p.1.old");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_newest_of_several_packs_set_aside_comes_back() {
+        let dir = std::env::temp_dir().join(format!("x870e-newest-{}", std::process::id()));
+        for newest in [1, 2, 3] {
+            let _ = std::fs::remove_dir_all(&dir);
+            for process in [1, 2, 3] {
+                let path = dir.join(format!(".p.{process}.old"));
+                create_dir(&path).unwrap();
+                write(&path.join(MANIFEST), &json(&Manifest::new(&process.to_string())).unwrap()).unwrap();
+                let age = if process == newest { 10 } else { 1000 };
+                let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+                std::fs::File::open(&path).unwrap().set_modified(time).unwrap();
+            }
+            restore_moved_packs(&dir);
+            assert_eq!(AssetPack::open(&dir.join("p")).unwrap().manifest.name, newest.to_string());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

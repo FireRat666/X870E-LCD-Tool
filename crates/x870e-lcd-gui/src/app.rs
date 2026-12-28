@@ -224,6 +224,9 @@ pub struct App {
     pub pack_name: String,
     pub pack_overwrite: bool,
     pub extracting: bool,
+    pub packs_dir: PathBuf,
+    /// The pack that is being loaded was chosen by the user: remember it once it is loaded.
+    remember_pack: bool,
 
     preview_tx: Sender<PreviewRequest>,
     preview_rx: Receiver<PreviewResult>,
@@ -313,6 +316,8 @@ impl App {
             pack_name: "firmware".to_string(),
             pack_overwrite: false,
             extracting: false,
+            packs_dir: packs_dir(),
+            remember_pack: false,
             preview_tx,
             preview_rx,
             preview_running: false,
@@ -496,23 +501,21 @@ impl App {
         });
     }
 
-    /// Selects a pack, or the built-in assets, and remembers it.
+    /// Selects a pack, or the built-in assets, and remembers it if it can be used.
     pub fn select_pack(&mut self, id: Option<String>) {
-        if !self.demo {
-            if let Err(e) = pack::select_pack(&packs_dir(), id.as_deref()) {
-                self.fail(format!("The selection cannot be saved: {e}"));
-            }
-        }
         self.load_pack(id);
+        self.remember_pack = !self.demo;
     }
 
-    fn load_pack(&mut self, id: Option<String>) {
+    pub fn load_pack(&mut self, id: Option<String>) {
+        self.remember_pack = false;
+        let dir = self.packs_dir.clone();
         self.skin_loading = true;
         self.skin_request += 1;
         let number = self.skin_request;
         self.events.run(move || {
             let skin = match &id {
-                Some(id) => AssetPack::open(&packs_dir().join(id))
+                Some(id) => AssetPack::open(&dir.join(id))
                     .map(|pack| (Arc::new(Skin::from_pack(&pack)), worker::load_gallery(&pack)))
                     .map_err(|e| format!("The pack \"{id}\" cannot be used: {e}")),
                 None => Ok((Arc::new(Skin::built_in()), Vec::new())),
@@ -642,12 +645,8 @@ impl App {
                             // The monitor is shown anew and needs its values, as in `show`.
                             self.send_texts(layout);
                         }
-                        Some(Shown { place: Place::FullScreen, .. }) => {}
-                        None => {
-                            if let Some(Ok(info)) = &self.own.info {
-                                self.own.on_panel = self.own.on_panel.filter(|_| info.state.choice.background.is_some());
-                            }
-                        }
+                        // `AnimationInfo` came before and told about the background.
+                        Some(Shown { place: Place::FullScreen, .. }) | None => {}
                     }
                     self.on_panel = match shown {
                         Some(Shown { place: Place::FullScreen, file, .. }) => Some(View::Own(file)),
@@ -691,11 +690,9 @@ impl App {
                 self.use_own(file);
                 self.own.file_slot = Some(slot);
             }
+            WindowEvent::Converting(text) => self.own.conversion = text,
             WindowEvent::Converted(result) => {
                 (self.own.converting, self.own.loading) = (false, false);
-                if !self.busy {
-                    self.progress = None;
-                }
                 match result {
                     Ok(file) => self.use_own(file),
                     Err(Some(error)) => self.fail(error),
@@ -704,7 +701,7 @@ impl App {
             }
             WindowEvent::Extracted(result) => {
                 self.extracting = false;
-                self.packs = x870e_lcd_assets::list_packs(&packs_dir());
+                self.packs = x870e_lcd_assets::list_packs(&self.packs_dir);
                 match result {
                     Ok(done) => {
                         self.say(format!(
@@ -726,6 +723,11 @@ impl App {
                         self.skin = skin;
                         self.gallery = gallery.into_iter().map(|item| GalleryImage::new(ctx, item)).collect();
                         self.pack = id;
+                        if self.remember_pack {
+                            if let Err(e) = pack::select_pack(&self.packs_dir, self.pack.as_deref()) {
+                                self.fail(format!("The selection cannot be saved: {e}"));
+                            }
+                        }
                     }
                     Err(error) => self.fail(error),
                 }
@@ -784,7 +786,7 @@ impl App {
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
-        if self.message.is_none() && self.progress.is_none() {
+        if self.message.is_none() && self.progress.is_none() && !self.own.converting {
             return;
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -793,15 +795,22 @@ impl App {
                 if let Some(progress) = &self.progress {
                     ui.spinner();
                     ui.label(progress);
-                    let job = self.busy && self.animation_running;
-                    let text = if job { "Cancel the conversion" } else { "Cancel" };
-                    if self.own.converting && style::button(ui, text, None) {
-                        self.own.cancel_conversion.store(true, Ordering::Relaxed);
-                    }
-                    if job && style::button(ui, "Cancel", None) {
+                    if self.busy && self.animation_running && style::button(ui, "Cancel", None) {
                         self.own.cancel_job.store(true, Ordering::Relaxed);
                     }
-                } else if let Some(message) = &self.message {
+                }
+                if self.own.converting {
+                    ui.spinner();
+                    ui.label(&self.own.conversion);
+                    let text = if self.progress.is_some() { "Cancel the conversion" } else { "Cancel" };
+                    if style::button(ui, text, None) {
+                        self.own.cancel_conversion.store(true, Ordering::Relaxed);
+                    }
+                }
+                if self.progress.is_some() || self.own.converting {
+                    return;
+                }
+                if let Some(message) = &self.message {
                     let text = RichText::new(&message.text).color(message.color);
                     let close = ui.small_button("✕").on_hover_text("Close this message").clicked();
                     ui.add(egui::Label::new(text).wrap());
@@ -1121,5 +1130,59 @@ mod tests {
         assert_eq!(texts(Some(80))[0], ("TEMP WARN".to_string(), "80.0\u{2103} !".to_string()));
         assert_eq!(texts(Some(80))[1].0, "GPU");
         assert_eq!(overheat(&TelemetrySnapshot::default(), Some(1)), None);
+    }
+
+    /// The window in demo mode, without a screen
+    fn app() -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some(LcdModel::Extreme), None);
+        (app, ctx)
+    }
+
+    #[test]
+    fn a_job_of_the_panel_leaves_the_conversion_alone() {
+        let (mut app, ctx) = app();
+        let done = || Event::AnimationDone { text: "done".into(), warning: None, shown: None };
+        for end in [done(), Event::JobFailed("no".into()), Event::Erased { slot: 1 }] {
+            app.own.converting = true;
+            app.events.send(Event::Window(WindowEvent::Converting("attempt 2".into())));
+            app.start_job("Uploading...".into());
+            app.events.send(end);
+            app.handle_events(&ctx);
+            assert_eq!((app.busy, &app.progress), (false, &None));
+            assert_eq!((app.own.converting, app.own.conversion.as_str()), (true, "attempt 2"));
+        }
+        // And the other way round
+        app.start_job("Uploading...".into());
+        app.events.send(Event::Window(WindowEvent::Converted(Err(None))));
+        app.handle_events(&ctx);
+        assert_eq!((app.busy, app.progress.as_deref(), app.own.converting), (true, Some("Uploading..."), false));
+    }
+
+    #[test]
+    fn only_a_pack_that_can_be_used_is_remembered() {
+        let base = std::env::temp_dir().join(format!("x870e-gui-select-{}", std::process::id()));
+        let dir = base.join("packs");
+        std::fs::create_dir_all(dir.join("good")).unwrap();
+        let manifest = r#"{"format": "x870e-lcd-assets", "version": 1, "name": "good"}"#;
+        std::fs::write(dir.join("good/pack.json"), manifest).unwrap();
+        let (mut app, ctx) = app();
+        app.packs_dir = dir.clone();
+        app.demo = false; // which would not save anything
+        let mut select = |id: Option<&str>| {
+            app.select_pack(id.map(String::from));
+            let start = Instant::now();
+            while app.skin_loading {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                app.handle_events(&ctx);
+            }
+            (app.pack.clone(), pack::selected_pack(&dir))
+        };
+        let good = Some("good".to_string());
+        assert_eq!(select(Some("good")), (good.clone(), good.clone()));
+        assert_eq!(select(Some("gone")), (good.clone(), good));
+        assert_eq!(select(None), (None, None));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

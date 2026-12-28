@@ -169,9 +169,23 @@ impl AssetPack {
     /// Whether what was opened is of this pack. The path can have changed since it was checked.
     fn check_opened(&self, file: &std::fs::File, relative: &str) -> Result<()> {
         self.check_same()?;
-        match opened_path(file).map(std::fs::read_link) {
-            Some(Ok(path)) if !path.starts_with(&self.root) => Err(AssetError::UnsafePath(relative.to_string())),
-            _ => Ok(()),
+        #[cfg(target_os = "linux")]
+        self.check_inside(std::fs::read_link(opened_path(file)), relative)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file, relative);
+        Ok(())
+    }
+
+    /// `path`: where the open file is. If nobody can tell, it is not used.
+    #[cfg(target_os = "linux")]
+    fn check_inside(&self, path: std::io::Result<PathBuf>, relative: &str) -> Result<()> {
+        match path {
+            Ok(path) if path.starts_with(&self.root) => Ok(()),
+            Ok(_) => Err(AssetError::UnsafePath(relative.to_string())),
+            Err(e) => {
+                let text = format!("cannot tell whether \"{relative}\" is inside of the pack, /proc is needed: {e}");
+                Err(AssetError::Pack(text))
+            }
         }
     }
 
@@ -191,12 +205,13 @@ impl AssetPack {
             options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK);
             let dir = options.open(&path).map_err(|source| AssetError::Io { path: path.clone(), source })?;
             self.check_opened(&dir, relative)?;
-            if let Some(listing) = opened_path(&dir).filter(|p| p.is_dir()) {
-                return Animation::from_listing(&listing, &path, fps);
-            }
+            Animation::from_listing(&opened_path(&dir), &path, fps)
         }
-        self.check_same()?;
-        Animation::from_dir(&path, fps)
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.check_same()?;
+            Animation::from_dir(&path, fps)
+        }
     }
 
     pub fn image(&self, name: &str) -> Result<Option<RgbaImage>> {
@@ -276,14 +291,9 @@ impl AssetPack {
 
 /// A path that leads to the open file, whatever has happened to its name
 #[cfg(target_os = "linux")]
-fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+fn opened_path(file: &std::fs::File) -> PathBuf {
     use std::os::fd::AsRawFd;
-    Some(format!("/proc/self/fd/{}", file.as_raw_fd()).into())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn opened_path(_: &std::fs::File) -> Option<PathBuf> {
-    None
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
 }
 
 /// Accepts only plain relative paths: no root, no "..", no drive or backslash.
@@ -326,7 +336,10 @@ pub fn check_pack_id(id: &str) -> Result<()> {
 /// while a program is replacing a pack: that one still needs what it set aside.
 pub fn restore_moved_packs(packs_dir: &Path) {
     let mut lock = None;
-    for entry in std::fs::read_dir(packs_dir).into_iter().flatten().flatten() {
+    let mut entries: Vec<_> = std::fs::read_dir(packs_dir).into_iter().flatten().flatten().collect();
+    // The newest first, should there be several of one name
+    entries.sort_by_cached_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
+    for entry in entries {
         let name = entry.file_name();
         let id = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".old")?.rsplit_once('.'));
         let Some((id, process)) = id else { continue };
@@ -443,6 +456,9 @@ mod tests {
         // The path led out of the pack after it was checked
         let outside = open_file(&other.join("a.png")).unwrap();
         assert!(matches!(pack.check_opened(&outside, "a.png"), Err(AssetError::UnsafePath(_))));
+        // Without /proc
+        let unknown = pack.check_inside(Err(std::io::ErrorKind::NotFound.into()), "a.png").unwrap_err();
+        assert!(unknown.to_string().contains("cannot tell"));
 
         std::fs::rename(&dir, base.join("before")).unwrap();
         std::fs::rename(&other, &dir).unwrap();

@@ -249,7 +249,8 @@ fn wait_for_start(bus: &dyn Bus, stock: &Image) -> Result<()> {
 
 /// The command that flashes the stock file, ready to be copied into a shell.
 fn command(stock: &Image) -> String {
-    format!("{} {}", program(), shell_word(&stock.name))
+    let sudo = if cfg!(unix) { "sudo " } else { "" };
+    format!("{sudo}{} {}", program(), shell_word(&stock.name))
 }
 
 /// This program as the shell finds it: it need not be in the PATH.

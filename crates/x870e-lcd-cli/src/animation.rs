@@ -12,7 +12,7 @@ use image::DynamicImage;
 use x870e_lcd_core::animation::{Animations, FileKind, Slot, Step};
 use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_convert::{convert_picture, convert_video, Options};
-use x870e_lcd_core::animation_file::{check, FileInfo, Limits};
+use x870e_lcd_core::animation_file::{read_and_check, FileInfo, Limits};
 use x870e_lcd_core::jpeg_stream::PanelLink;
 use x870e_lcd_core::{Feature, HwLayout, LcdDevice, SlotCatalog, SlotEntry};
 
@@ -219,11 +219,10 @@ fn prepare(input: &Path, output: &Path, options: &Options, force: bool) -> Resul
 }
 
 fn check_file(file: &Path, limits: &Limits) -> Result<(Vec<u8>, FileInfo)> {
-    let data = std::fs::read(file).with_context(|| format!("Cannot read {}", file.display()))?;
-    let info = check(&data, limits).with_context(|| {
+    let checked = read_and_check(file, limits).with_context(|| format!("Cannot read {}", file.display()))?;
+    checked.with_context(|| {
         format!("The panel cannot show {}. \"x870e-lcd animation prepare\" makes a file that fits", file.display())
-    })?;
-    Ok((data, info))
+    })
 }
 
 /// One line on the terminal that is written again and again
@@ -473,5 +472,12 @@ mod tests {
         assert!(prepare(&here, &here, &options, true).unwrap_err().to_string().contains("input"));
         let error = prepare(&here, Path::new("x.mp4"), &options, false).unwrap_err().to_string();
         assert!(error.contains(".avi"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_without_an_end_is_refused() {
+        let error = check_file(Path::new("/dev/zero"), &Limits::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("neither an AVI file"), "{error:#}");
     }
 }

@@ -40,7 +40,12 @@ impl AnimationCatalog {
 
     pub fn add(&mut self, slot: u8, title: &str, data: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        fs::write(self.path(slot), data)?;
+        // An error in between, such as a full disk, must not damage the old copy.
+        let part = self.path(slot).with_extension(format!("avi.{}.tmp", std::process::id()));
+        if let Err(e) = fs::write(&part, data).and_then(|()| fs::rename(&part, self.path(slot))) {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
         self.slots.insert(slot, AnimationEntry { title: title.into(), file_size_bytes: data.len() });
         self.save()
     }
@@ -73,6 +78,14 @@ mod tests {
         let mut again = AnimationCatalog::load_from(&dir);
         assert_eq!(again.slots, catalog.slots);
         assert_eq!(fs::read(again.path(7)).unwrap(), b"data");
+        // The new copy cannot be written: the old one stays as it is.
+        let part = dir.join(format!("slot_7.avi.{}.tmp", std::process::id()));
+        fs::create_dir(&part).unwrap();
+        assert!(again.add(7, "new.avi", b"new").is_err());
+        assert_eq!((fs::read(again.path(7)).unwrap(), &again.slots), (b"data".to_vec(), &catalog.slots));
+        fs::remove_dir(&part).unwrap();
+        again.add(7, "new.avi", b"new").unwrap();
+        assert_eq!(fs::read(again.path(7)).unwrap(), b"new");
         again.remove(7).unwrap();
         assert!(!again.path(7).exists() && AnimationCatalog::load_from(&dir).slots.is_empty());
         fs::remove_dir_all(&dir).unwrap();

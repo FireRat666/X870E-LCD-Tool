@@ -127,6 +127,8 @@ pub enum WindowEvent {
     MbManagerPicked(std::path::PathBuf),
     OwnPicked(std::path::PathBuf),
     OwnLoaded { path: std::path::PathBuf, file: Result<crate::animations::OwnFile, String> },
+    /// How far the conversion is
+    Converting(String),
     Converted(Result<crate::animations::OwnFile, Option<String>>),
     /// This computer's copy of the file in a slot
     SlotLoaded(Slot, crate::animations::OwnFile),
@@ -189,10 +191,20 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
             Command::Upload(upload) => {
                 events.send(Event::Progress(format!("Uploading to slot {} (demo)...", upload.slot)));
                 std::thread::sleep(Duration::from_secs(1));
+                match encode_to_jpeg(&upload.picture, upload.quality) {
+                    Ok(jpeg) => *panel.file(Slot::jpeg(upload.slot)) = Some(jpeg),
+                    Err(e) => {
+                        events.send(Event::JobFailed(format!("The picture cannot be encoded: {e}")));
+                        continue;
+                    }
+                }
                 let (slot, picture) = (upload.slot, Arc::new(upload.picture));
                 events.send(Event::Uploaded { slot, picture });
             }
-            Command::Erase(slot) => events.send(Event::Erased { slot }),
+            Command::Erase(slot) => {
+                *panel.file(Slot::jpeg(slot)) = None;
+                events.send(Event::Erased { slot });
+            }
             Command::CopyPreload(_) => events.send(Event::JobFailed("The demo has no preload image.".into())),
             Command::Animation(job, cancel) => {
                 if let Err(e) = run_animation(model, &mut panel, job, &cancel, events, None) {
@@ -682,6 +694,25 @@ mod tests {
         let events: Vec<_> = rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, Event::SlotChanged(slot) if *slot == Slot::avi(2))));
         assert!(!events.iter().any(|e| matches!(e, Event::AnimationDone { .. })));
+    }
+
+    #[test]
+    fn the_demo_panel_knows_its_pictures() {
+        let (events, rx) = Events::new(&egui::Context::default());
+        let commands = start_device(events, Some(LcdModel::Extreme));
+        let filled = |command| {
+            commands.send(command).unwrap();
+            commands.send(Command::Animation(AnimationJob::Look, Arc::default())).unwrap();
+            loop {
+                let event = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                if let Event::AnimationInfo(info) = event {
+                    break info.unwrap().storage.is_filled(Slot::jpeg(4));
+                }
+            }
+        };
+        let picture = RgbImage::new(720, 1280);
+        assert!(filled(Command::Upload(Upload { slot: 4, title: "a".into(), picture, quality: 80 })));
+        assert!(!filled(Command::Erase(4)));
     }
 
     #[test]

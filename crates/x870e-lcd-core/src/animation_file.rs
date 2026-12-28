@@ -4,7 +4,9 @@
 //! up to half a minute per megabyte. So this follows its rules step by step
 //! (`custom/anim_core.c`, `custom/stream_jpeg.c`) and says in words what is wrong.
 
+use std::io::Read;
 use std::ops::Range;
+use std::path::Path;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -204,6 +206,19 @@ pub fn check(data: &[u8], limits: &Limits) -> Result<FileInfo, FileError> {
     } else {
         Err(FileError::Unknown)
     }
+}
+
+/// Reads and checks a file, but reads no more of it than what tells that it is too big.
+pub fn read_and_check(path: &Path, limits: &Limits) -> std::io::Result<Result<(Vec<u8>, FileInfo), FileError>> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len() as usize;
+    let mut data = Vec::new();
+    file.take((limits.max_file as u64).saturating_add(1)).read_to_end(&mut data)?;
+    let info = check(&data, limits);
+    if data.len() > limits.max_file && info != Err(FileError::Unknown) {
+        return Ok(Err(FileError::TooBig { size: size.max(data.len()), limit: limits.max_file }));
+    }
+    Ok(info.map(|info| (data, info)))
 }
 
 fn u32_at(data: &[u8], at: usize) -> usize {

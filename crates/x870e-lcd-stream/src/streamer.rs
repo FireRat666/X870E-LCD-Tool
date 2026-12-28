@@ -265,6 +265,8 @@ fn flush(
 ) -> Result<()> {
     let end = clock.now() + FLUSH;
     while stats.is_running() && clock.now() < end {
+        // In this order: a report that comes between the two is seen by the second one.
+        let pending = transport.picture_pending()?;
         if transport.picture_lost()? {
             let start = clock.now();
             if transport.send(picture)? == Delivery::Sent {
@@ -273,7 +275,7 @@ fn flush(
             }
             transport.wait_ready(clock, stats.settle())?;
             clock.sleep((start + stats.interval()).min(end).saturating_sub(clock.now()));
-        } else if transport.picture_pending()? {
+        } else if pending {
             clock.sleep(POLL);
         } else {
             break;

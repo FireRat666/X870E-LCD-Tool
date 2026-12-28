@@ -24,6 +24,9 @@ struct State {
     stopping: bool,
     /// What to tell the user when the program ends now
     note: &'static str,
+    /// What the ignored signals did before the write: `nohup` lets SIGHUP be ignored all the time.
+    #[cfg(unix)]
+    before: Vec<(libc::c_int, libc::sighandler_t)>,
 }
 
 #[derive(Debug)]
@@ -40,7 +43,13 @@ pub enum Signal {
 
 impl Guard {
     pub fn new() -> Self {
-        Self(Mutex::new(State { writing: false, stopping: false, note: NOTHING_CHANGED }))
+        Self(Mutex::new(State {
+            writing: false,
+            stopping: false,
+            note: NOTHING_CHANGED,
+            #[cfg(unix)]
+            before: Vec::new(),
+        }))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -64,8 +73,12 @@ impl Guard {
         if state.stopping {
             bail!("Stopped before the erase command, the firmware of the panel was not changed");
         }
+        // A closed terminal (SIGHUP) or `kill` (SIGTERM) must not end the program during the write.
+        #[cfg(unix)]
+        if !state.writing {
+            state.before = ignore(&[libc::SIGHUP, libc::SIGTERM]);
+        }
         state.writing = true;
-        ignore_termination(true);
         Ok(())
     }
 
@@ -74,7 +87,8 @@ impl Guard {
         let mut state = self.state();
         state.writing = false;
         state.note = note;
-        ignore_termination(false);
+        #[cfg(unix)]
+        restore(std::mem::take(&mut state.before));
     }
 
     /// Whether Ctrl-C was pressed during the write.
@@ -83,19 +97,20 @@ impl Guard {
     }
 }
 
-/// A closed terminal (SIGHUP) or `kill` (SIGTERM) must not end the program during the write.
-fn ignore_termination(ignore: bool) {
-    #[cfg(unix)]
-    {
-        let action = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
-        // SAFETY: both are valid dispositions, and no other code in this program sets them
-        unsafe {
-            libc::signal(libc::SIGHUP, action);
-            libc::signal(libc::SIGTERM, action);
-        }
+/// Ignores the signals and returns what they did before.
+#[cfg(unix)]
+fn ignore(signals: &[libc::c_int]) -> Vec<(libc::c_int, libc::sighandler_t)> {
+    // SAFETY: SIG_IGN is a valid disposition.
+    let before = signals.iter().map(|&s| (s, unsafe { libc::signal(s, libc::SIG_IGN) }));
+    before.filter(|(_, action)| *action != libc::SIG_ERR).collect()
+}
+
+#[cfg(unix)]
+fn restore(before: Vec<(libc::c_int, libc::sighandler_t)>) {
+    for (signal, action) in before {
+        // SAFETY: the action was in use before `ignore`.
+        unsafe { libc::signal(signal, action) };
     }
-    #[cfg(not(unix))]
-    let _ = ignore;
 }
 
 #[cfg(test)]
@@ -118,5 +133,20 @@ mod tests {
         let guard = Guard::new();
         assert_eq!(guard.signal(), Signal::Exit(NOTHING_CHANGED));
         assert!(guard.begin_write().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_do_afterwards_what_they_did_before() {
+        // Signals that no other test uses. One is ignored from the start, as SIGHUP with `nohup`.
+        let signals = [libc::SIGUSR1, libc::SIGWINCH];
+        let set = |signal, action| unsafe { libc::signal(signal, action) };
+        set(signals[0], libc::SIG_IGN);
+        set(signals[1], libc::SIG_DFL);
+        let before = ignore(&signals);
+        assert_eq!(set(signals[1], libc::SIG_IGN), libc::SIG_IGN);
+        restore(before);
+        assert_eq!(set(signals[0], libc::SIG_DFL), libc::SIG_IGN);
+        assert_eq!(set(signals[1], libc::SIG_DFL), libc::SIG_DFL);
     }
 }

@@ -413,9 +413,9 @@ impl App {
                     self.select_pack(id);
                 }
                 if button(ui, "Refresh", None) {
-                    self.packs = list_packs(&packs_dir());
+                    self.packs = list_packs(&self.packs_dir);
                     // Files of the selected pack may have changed as well
-                    self.select_pack(self.pack.clone());
+                    self.load_pack(self.pack.clone());
                 }
                 if self.skin_loading {
                     ui.spinner();

@@ -336,13 +336,14 @@ impl StreamGuiApp {
             self.media_path = Some(path);
             self.status_message = "Video loaded successfully".to_string();
         } else {
-            // Stop any playing video
-            if let Ok(mut player) = self.video_player.lock() {
-                player.close();
-            }
-
             match image::open(&path) {
-                Ok(img) => self.show_image(path, img, ctx),
+                Ok(img) => {
+                    // Stop any playing video
+                    if let Ok(mut player) = self.video_player.lock() {
+                        player.close();
+                    }
+                    self.show_image(path, img, ctx);
+                }
                 Err(e) => {
                     self.status_message = format!("Image Load Error: {}", e);
                 }
@@ -991,5 +992,38 @@ impl eframe::App for StreamGuiApp {
                 ui.image((tex.id(), panel * scale));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs ffmpeg: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_picture_that_cannot_be_opened_leaves_the_video_alone() {
+        let dir = std::env::temp_dir().join(format!("x870e-lcd-stream-gui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (video, picture) = (dir.join("a.mp4"), dir.join("a.png"));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=2"])
+            .arg(&video)
+            .status();
+        assert!(made.unwrap().success());
+        std::fs::write(&picture, "no picture").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = StreamGuiApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None, true, None);
+        let loaded = |app: &StreamGuiApp| app.video_player.lock().unwrap().position().is_some();
+        app.load_media_file(video.clone(), &ctx);
+        assert!(loaded(&app), "{}", app.status_message);
+        app.load_media_file(picture.clone(), &ctx);
+        assert!(app.status_message.contains("Image Load Error"));
+        assert!(loaded(&app) && app.media_kind == MediaKind::Video && app.media_path == Some(video));
+        image::RgbImage::new(8, 8).save(&picture).unwrap();
+        app.load_media_file(picture, &ctx);
+        assert!(!loaded(&app) && app.media_kind == MediaKind::Image);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

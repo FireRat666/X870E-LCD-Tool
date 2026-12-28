@@ -414,8 +414,10 @@ fn commands_can_be_copied_with_any_path() {
     // Also when the program is not in the PATH
     assert_eq!(program(), shell_word(std::env::current_exe().unwrap().to_str().unwrap()));
     let stock = Image { name: "a b.bin".into(), ..stock() };
-    assert!(repair(&stock).contains(&format!("{} 'a b.bin' --no-reboot", program())));
-    assert!(lost(&stock).contains(&format!("{} 'a b.bin' --catch", program())));
+    // Without it the tool would only say that it needs it
+    let sudo = if cfg!(unix) { "  sudo " } else { "  " };
+    assert!(repair(&stock).contains(&format!("{sudo}{} 'a b.bin' --no-reboot", program())));
+    assert!(lost(&stock).contains(&format!("{sudo}{} 'a b.bin' --catch", program())));
 }
 
 #[test]

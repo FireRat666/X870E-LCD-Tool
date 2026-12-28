@@ -301,6 +301,55 @@ impl FrameTransport for Lossy {
     fn finish(&mut self) {}
 }
 
+/// A panel whose report that the first picture is lost arrives with the question of this number
+struct LateReport {
+    clock: FakeClock,
+    sent: u32,
+    questions: u32,
+    arrives: u32,
+}
+
+impl LateReport {
+    fn arrived(&mut self) -> bool {
+        self.questions += 1;
+        self.questions >= self.arrives
+    }
+}
+
+impl FrameTransport for LateReport {
+    fn send(&mut self, _: &[u8]) -> Result<Delivery> {
+        self.sent += 1;
+        self.clock.sleep(ms(10));
+        Ok(Delivery::Sent)
+    }
+    fn wait_ready(&mut self, _: &dyn Clock, _: Duration) -> Result<()> {
+        Ok(())
+    }
+    fn picture_lost(&mut self) -> Result<bool> {
+        Ok(self.arrived() && self.sent == 1)
+    }
+    fn picture_pending(&mut self) -> Result<bool> {
+        Ok(!self.arrived() && self.sent == 1)
+    }
+    fn finish(&mut self) {}
+}
+
+#[test]
+fn a_report_between_two_questions_is_not_missed() {
+    for arrives in 1..=8 {
+        let clock = FakeClock::new();
+        let mut panel = LateReport { clock: clock.clone(), sent: 0, questions: 0, arrives };
+        let mut count = 0;
+        let mut source = |_: &mut Vec<u8>, _: &StreamerStats| {
+            count += 1;
+            Ok(if count > 1 { Taken::End } else { Taken::Frame })
+        };
+        stream(&mut source, &mut panel, &clock, &StreamerStats::new(0), FRAME, |_| {}).unwrap();
+        assert_eq!(panel.sent, 2, "report at question {arrives}");
+        assert!(clock.now() < FLUSH);
+    }
+}
+
 #[test]
 fn the_last_picture_is_repeated_within_the_limit() {
     let clock = FakeClock::new();

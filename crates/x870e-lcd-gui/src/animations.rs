@@ -1,6 +1,5 @@
 //! The tab for the user's own animations, which need the custom firmware.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use x870e_lcd_assets::Animation;
 use x870e_lcd_core::animation::{FileKind, LoadState, Slot};
 use x870e_lcd_core::animation_catalog::AnimationCatalog;
 use x870e_lcd_core::animation_convert::{convert_picture, convert_video, ConvertError, Options};
-use x870e_lcd_core::animation_file::{build_avi, check, megabytes, FileError, FileInfo, Limits};
+use x870e_lcd_core::animation_file::{build_avi, check, megabytes, read_and_check, FileInfo, Limits};
 use x870e_lcd_core::{config_dir, encode_to_jpeg, FitMode, CUSTOM_SLOT_COUNT};
 use x870e_lcd_preview::Own;
 
@@ -53,18 +52,8 @@ impl OwnFile {
 
     fn open(path: &Path, limits: &Limits) -> Result<Self, String> {
         let unreadable = |e: std::io::Error| format!("it cannot be read: {e}");
-        let file = std::fs::File::open(path).map_err(unreadable)?;
-        let size = file.metadata().map_err(unreadable)?.len() as usize;
-        // No more than what tells that it is too big: the source of a conversion can be huge.
-        let mut data = Vec::new();
-        file.take(limits.max_file as u64 + 1).read_to_end(&mut data).map_err(unreadable)?;
-        if data.len() > limits.max_file {
-            let error = match check(&data, limits) {
-                Err(FileError::Unknown) => FileError::Unknown,
-                _ => FileError::TooBig { size: size.max(data.len()), limit: limits.max_file },
-            };
-            return Err(error.to_string());
-        }
+        // The source of a conversion can be huge.
+        let (data, _) = read_and_check(path, limits).map_err(unreadable)?.map_err(|e| e.to_string())?;
         Self::new(file_name(path), data, limits)
     }
 
@@ -125,6 +114,8 @@ pub struct OwnState {
     start: f64,
     length: f64,
     pub converting: bool,
+    /// How far the conversion is. The panel can have a job of its own in the meantime.
+    pub conversion: String,
     /// Ends the conversion
     pub cancel_conversion: Arc<AtomicBool>,
     /// Ends the job that the panel does
@@ -158,6 +149,7 @@ impl OwnState {
             start: 0.0,
             length: 0.0,
             converting: false,
+            conversion: String::new(),
             cancel_conversion: Arc::default(),
             cancel_job: Arc::default(),
             on_panel: None,
@@ -183,6 +175,8 @@ impl OwnState {
     pub fn forget_panel(&mut self) {
         self.info = None;
         self.asked = false;
+        self.file_slot = None;
+        self.on_panel = None;
     }
 
     /// What the panel has stored was changed elsewhere: the tab asks again.
@@ -194,6 +188,9 @@ impl OwnState {
         if let (Ok(new), None) = (&info, &self.info) {
             self.running = new.state.choice.running.is_some();
             self.standby = new.state.choice.standby.is_some();
+        }
+        if let Ok(new) = &info {
+            self.on_panel = new.state.choice.background.map(|_| self.on_panel.unwrap_or(UNKNOWN_FILE));
         }
         self.info = Some(info);
     }
@@ -279,6 +276,7 @@ impl App {
     fn convert_own(&mut self) {
         let Some(input) = self.own.source.clone() else { return };
         self.own.converting = true;
+        self.own.conversion = "Converting...".into();
         self.message = None;
         self.own.cancel_conversion = Arc::default();
         let (events, cancel) = (self.events.clone(), self.own.cancel_conversion.clone());
@@ -294,7 +292,7 @@ impl App {
         let dir = if self.demo { std::env::temp_dir() } else { config_dir().join("animations") };
         self.events.run(move || {
             let result = convert(&input, &dir, &options, &mut |text| {
-                events.send(Event::Progress(text));
+                events.send(Event::Window(WindowEvent::Converting(text)));
                 !cancel.load(Ordering::Relaxed)
             });
             WindowEvent::Converted(result)
@@ -620,6 +618,23 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use x870e_lcd_core::LcdModel;
 
+    /// A new directory that is deleted at the end, also when the test fails
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("x870e-gui-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn until<T>(rx: &Receiver<Event>, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
         loop {
             let event = rx.recv_timeout(Duration::from_secs(20)).expect("an event");
@@ -681,12 +696,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_connection_does_not_keep_the_old_background() {
+        use x870e_lcd_core::animation::Animations;
+        use x870e_lcd_core::animation_model::PanelModel;
+        let info = |background| {
+            let mut model = PanelModel::new(|_| {});
+            let mut panel = Animations::connect(&mut model).unwrap();
+            let mut state = panel.state().unwrap();
+            state.choice.background = background;
+            Ok(AnimationInfo { capabilities: panel.capabilities, state, storage: panel.storage().unwrap() })
+        };
+        let mut own = OwnState::new(true);
+        (own.file, own.number, own.behind) = (Some(OwnFile::made_up().unwrap()), 3, true);
+        for (background, on_panel) in [(None, None), (Some(Slot::avi(2)), Some(UNKNOWN_FILE))] {
+            (own.on_panel, own.file_slot) = (Some(3), Some(Slot::avi(2)));
+            own.set_info(info(Some(Slot::avi(2))));
+            assert!(!own.background_differs(), "the same connection");
+            own.forget_panel();
+            own.set_info(info(background));
+            assert_eq!((own.on_panel, own.file_slot), (on_panel, None));
+            assert!(own.background_differs());
+        }
+    }
+
+    #[test]
     fn the_copy_of_a_picture_can_be_sent_again() {
-        let path = std::env::temp_dir().join(format!("x870e-copy-{}.jpg", std::process::id()));
+        let dir = TempDir::new("copy");
+        let path = dir.0.join("a.jpg");
         image::RgbImage::from_pixel(720, 1280, image::Rgb([200, 40, 90])).save(&path).unwrap();
         assert!(OwnFile::open(&path, &Limits::default()).is_err(), "not in the panel's form");
         let file = OwnFile::open_copy(&path, FileKind::Jpeg, &Limits::default());
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(file.unwrap().info.kind, FileKind::Jpeg);
     }
 
@@ -703,7 +742,8 @@ mod tests {
 
     #[test]
     fn a_file_that_is_too_big_is_not_read_to_its_end() {
-        let path = std::env::temp_dir().join(format!("x870e-big-{}", std::process::id()));
+        let dir = TempDir::new("big");
+        let path = dir.0.join("a");
         let limits = Limits::default();
         for (start, problem) in [(&b"RIFF"[..], "takes at most"), (b"\0\0\0\x20ftyp", "neither")] {
             std::fs::write(&path, start).unwrap();
@@ -712,6 +752,5 @@ mod tests {
             let error = OwnFile::open(&path, &limits).err().unwrap();
             assert!(error.contains(problem), "{error}");
         }
-        std::fs::remove_file(&path).unwrap();
     }
 }
