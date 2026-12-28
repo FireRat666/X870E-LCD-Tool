@@ -271,7 +271,8 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
         match look(bus)? {
             Panel::Missing | Panel::Update => break,
             Panel::Normal => {
-                if bus.now() - *steady.get_or_insert(bus.now()) >= STEADY {
+                let now = bus.now();
+                if now - *steady.get_or_insert(now) >= STEADY {
                     return Ok(());
                 }
             }

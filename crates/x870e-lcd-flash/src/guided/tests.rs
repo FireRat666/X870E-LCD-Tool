@@ -141,8 +141,11 @@ impl Bus for SimBus {
         Ok(Box::new(SimLink(self.0.clone(), Update)))
     }
 
+    /// Goes on with every look, as a real clock does
     fn now(&self) -> Duration {
-        self.0.borrow().now
+        let mut sim = self.0.borrow_mut();
+        sim.advance(Duration::from_nanos(100));
+        sim.now
     }
 
     fn sleep(&self, time: Duration) {
