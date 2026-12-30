@@ -228,7 +228,9 @@ impl CropWindow {
                 style::row(ui, "Scaling", |ui| scaling(ui, &mut framing.fit));
                 style::row(ui, "Size of the frame", |ui| {
                     let cover = framing.fit == FitMode::Cover;
-                    let mut percent = framing.scale * 100.0;
+                    // The slider rounds its value and calls that a change, which would undo small steps of
+                    // the mouse. With a rounded one only the user makes a change.
+                    let mut percent = (framing.scale * 100.0).round();
                     let slider = Slider::new(&mut percent, MIN_SCALE * 100.0..=100.0).suffix("%").fixed_decimals(0);
                     if ui.add_enabled(cover, slider).changed() {
                         framing.scale = percent / 100.0;
@@ -382,5 +384,37 @@ mod tests {
         assert!(crop.preview.is_some());
         assert!(!crop.running && crop.asked == Some(crop.framing));
         assert!(crop.kilobytes > 0);
+    }
+
+    #[test]
+    fn a_corner_follows_a_slow_mouse() {
+        let ctx = egui::Context::default();
+        let image = Arc::new(DynamicImage::ImageRgb8(RgbImage::new(100, 100)));
+        let mut crop = CropWindow::new(&ctx, "a".into(), 0, image, egui::ColorImage::example(), 80);
+        let mut draw = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| crop.contents(ui, false, None));
+            });
+            (output.platform_output.cursor_icon, crop.framing.scale)
+        };
+        // The first place from the top at which the cursor tells of a corner is the top left one.
+        let places = (0..60).flat_map(|y| (0..60).map(move |x| pos2(x as f32 * 8.0, y as f32 * 8.0)));
+        let corner = places.into_iter().find(|at| {
+            draw(vec![egui::Event::PointerMoved(*at)]);
+            draw(vec![]).0 == egui::CursorIcon::ResizeNwSe
+        });
+        let corner = corner.expect("a corner");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        draw(vec![button(corner, true)]);
+        for step in 1..=40 {
+            draw(vec![egui::Event::PointerMoved(corner + Vec2::splat(step as f32))]);
+        }
+        // 40 of the 340 points of the canvas, less those before it counts as a drag
+        let (_, scale) = draw(vec![button(corner + Vec2::splat(40.0), false)]);
+        assert!((0.87..0.91).contains(&scale), "{scale}");
+        assert_eq!(draw(vec![]).1, scale, "it stays there");
     }
 }
