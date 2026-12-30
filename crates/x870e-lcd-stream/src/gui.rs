@@ -597,8 +597,10 @@ impl eframe::App for StreamGuiApp {
             ui.label(&self.status_message);
             if self.stream.is_some() {
                 ui.label(self.stats.summary()).on_hover_text(
-                    "Dropped: frames of the video that the panel is too slow for. They are left out so that the \
-                     video keeps its speed.\nUnchanged: not sent, because the panel already shows the same picture.",
+                    "Skipped before sending: frames of the video that were left out so that it keeps its speed, \
+                     because it has more than the panel can show or than the limit allows. The frames that were \
+                     sent are not among them.\nNot shown: frames that were sent, but that the panel did not show.\n\
+                     Unchanged: not sent, because the panel already shows the same picture.",
                 );
             }
             ui.add_space(6.0);

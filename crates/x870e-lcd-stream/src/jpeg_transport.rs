@@ -50,8 +50,9 @@ pub fn encode_frame(frame: &[u8], quality: u8, jpeg: &mut Vec<u8>) -> Result<()>
     x870e_lcd_core::encode_bgra_frame(frame, size, quality, jpeg).context("Could not encode a frame")
 }
 
-/// Chooses quality and frame rate: less quality first, then fewer frames; back in the
-/// opposite order.
+/// Chooses quality and frame rate. On a slow link less quality comes first, then fewer frames;
+/// back in the opposite order. A slow panel gets fewer frames only: it needs the same time for a
+/// picture of any quality (44 ms on an X870E Extreme, from 50 to 130 KB).
 #[derive(Debug)]
 struct Rate {
     quality: u8,
@@ -68,8 +69,10 @@ struct Rate {
     patience: u32,
     /// Windows since the last such try, and whether it was for more frames
     since_raise: Option<(u32, bool)>,
-    /// Quality and frames per second before the quality went down because of the panel
-    before: Option<(u8, f32)>,
+    /// Windows in a row in which the panel was too slow, but not the link
+    slow_windows: u32,
+    /// More frames were tried and were too much for the panel, not for the link.
+    slow_panel: bool,
 }
 
 impl Rate {
@@ -79,6 +82,8 @@ impl Rate {
     const WORST: u8 = 40;
     const MAX_DIVISOR: u32 = 6;
     const MAX_PATIENCE: u32 = 64;
+    /// So many `slow_windows` are no hiccup
+    const SLOW: u32 = 3;
 
     fn new(now: Duration) -> Self {
         Self {
@@ -92,7 +97,8 @@ impl Rate {
             good_windows: 0,
             patience: 2,
             since_raise: None,
-            before: None,
+            slow_windows: 0,
+            slow_panel: false,
         }
     }
 
@@ -123,30 +129,27 @@ impl Rate {
             if failed_raise.is_some() {
                 self.patience = (self.patience * 2).min(Self::MAX_PATIENCE);
             }
-            let rate = self.ended as f32 / time.as_secs_f32();
-            let (quality, old_rate) = *self.before.get_or_insert((self.quality, rate));
-            // A link with time to spare is not the reason, and smaller frames may not help.
-            let no_help = !slow_link && quality >= self.quality.saturating_add(20) && rate < 1.1 * old_rate;
-            if no_help || failed_raise.is_some_and(|(_, frames)| frames) {
-                self.divisor = (self.divisor + 1).min(Self::MAX_DIVISOR);
-                self.quality = quality.max(self.quality);
-                self.before = None;
-            } else if self.quality > Self::WORST {
+            self.slow_windows = if slow_link { 0 } else { self.slow_windows + 1 };
+            // What was raised last goes down again. Otherwise the link decides.
+            let less_quality = failed_raise.map_or(slow_link, |(_, frames)| !frames);
+            if less_quality && self.quality > Self::WORST {
                 self.quality = self.quality.saturating_sub(12).max(Self::WORST);
-            } else {
+            } else if slow_link || failed_raise.is_some() || self.slow_windows >= Self::SLOW {
                 self.divisor = (self.divisor + 1).min(Self::MAX_DIVISOR);
-                self.before = None;
+                self.slow_panel = !slow_link && failed_raise.is_some();
+                self.slow_windows = 0;
             }
             debug!("less: quality {}, every {} refreshes", self.quality, self.divisor);
         } else {
             self.good_windows += 1;
-            self.before = None;
-            // Better quality costs time to send; fewer frames are only needed at the lowest.
-            let room = self.divisor > 1 || self.quality < Self::BEST && transfer < interval.mul_f32(0.45);
-            if room && self.good_windows >= self.patience {
+            self.slow_windows = 0;
+            // Better quality costs time to send. With a slow link more frames come first.
+            let better = self.quality < Self::BEST && transfer < interval.mul_f32(0.45);
+            let more_frames = self.divisor > 1 && !(self.slow_panel && better);
+            if (more_frames || better) && self.good_windows >= self.patience {
                 self.good_windows = 0;
-                self.since_raise = Some((0, self.divisor > 1));
-                if self.divisor > 1 {
+                self.since_raise = Some((0, more_frames));
+                if more_frames {
                     self.divisor -= 1;
                 } else {
                     self.quality = (self.quality + 4).min(Self::BEST);

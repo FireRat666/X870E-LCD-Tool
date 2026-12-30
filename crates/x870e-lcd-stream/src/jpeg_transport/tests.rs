@@ -150,6 +150,25 @@ fn a_slow_decoder_gets_fewer_frames_without_delay() {
 }
 
 #[test]
+fn a_slow_panel_keeps_the_quality() {
+    // As measured on an X870E Extreme, whose display is slower than it says. The start is slow, so
+    // that everything later looks faster.
+    let mut qualities = Vec::new();
+    for seconds in [3, 6, 10, 30, 60] {
+        let panel = Panel::new(|m| {
+            (m.decode, m.refresh, m.link_speed) = (ms(44), Duration::from_micros(35_300), 16_000);
+            m.busy = |n| n < 6;
+        });
+        let run = play(&panel, 30, seconds, 150_000);
+        run.result.unwrap();
+        qualities.push(run.transport.rate.quality);
+        let got = rate(&panel.model.lock().unwrap(), 2, seconds);
+        assert!(seconds < 10 || got > 12.5, "{got}");
+    }
+    assert!(qualities.iter().all(|q| *q >= Rate::START), "{qualities:?}");
+}
+
+#[test]
 fn frames_that_are_too_large_are_encoded_again() {
     let panel = Panel::new(|m| m.buffer_size = 200 * 1024);
     let run = play(&panel, 30, 3, 400_000);
@@ -182,7 +201,8 @@ fn lost_events_and_replies_do_not_stop_the_stream() {
     // The next event shows that one was lost. That costs one refresh, no time-out.
     assert!(rate(&model, 5, 20) > 25.0, "{}", rate(&model, 5, 20));
     assert_eq!(model.transfers, model.accepted, "the state tells that a frame was accepted");
-    assert!(worst_delay(&model, 30) < ms(150));
+    // A little more than without losses: a lost reply costs its time-out.
+    assert!(worst_delay(&model, 30) < ms(170));
 }
 
 #[test]

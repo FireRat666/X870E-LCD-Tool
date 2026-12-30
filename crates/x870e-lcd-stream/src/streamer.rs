@@ -131,7 +131,7 @@ impl StreamerStats {
     pub fn summary(&self) -> String {
         if let Some(panel) = self.panel.lock().ok().and_then(|g| g.clone()) {
             return format!(
-                "{panel} | {} sent, {} dropped, {} unchanged | transfer {} ms",
+                "{panel} | {} sent, {} skipped before sending, {} unchanged | transfer {} ms",
                 self.frames_sent.load(Ordering::Relaxed),
                 self.dropped.load(Ordering::Relaxed),
                 self.unchanged.load(Ordering::Relaxed),
@@ -140,7 +140,7 @@ impl StreamerStats {
         }
         let limit = self.max_fps().map_or(String::new(), |fps| format!(" of at most {fps:.1}"));
         format!(
-            "{:.1} fps{limit} | {} sent, {} dropped, {} unchanged | transfer {} ms + wait {} ms",
+            "{:.1} fps{limit} | {} sent, {} skipped before sending, {} unchanged | transfer {} ms + wait {} ms",
             self.fps(),
             self.frames_sent.load(Ordering::Relaxed),
             self.dropped.load(Ordering::Relaxed),

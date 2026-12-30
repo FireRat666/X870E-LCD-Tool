@@ -330,14 +330,14 @@ Stream custom 720×1280 content directly to the onboard LCD panel, without teari
 - **Videos play at their real speed.** Whenever the panel is ready it gets the newest frame, and the frames in between are left out. The tool measures how long a frame takes to send, so the rate follows from what the connection can take.
 - **Wait after each frame** (`--pacing-ms`, 200 or 250 ms by default). The firmware does not say when it has drawn a frame, and a frame that arrives too early overwrites the picture being drawn. Shorter waits give more frames per second but can tear; the tool then shows a warning.
 - **Unchanged pictures are not sent again**, except once every 30 seconds.
-- The CLI and the GUI show the real frame rate, the highest rate possible with the measured transfer time, and the dropped and unchanged frames.
+- The CLI and the GUI show the real frame rate, the highest rate possible with the measured transfer time, the frames of the video that were skipped before sending (more than the panel can show, or than the limit allows), and the unchanged ones.
 
 **With the custom firmware** (built with `STREAM=1`) the tool sends JPEG frames instead, at up to the
 panel's refresh rate of about 30 per second. It finds this out by itself; other firmware gets raw frames
 as described above. The panel reports each frame it shows, so there is no fixed wait and `--pacing-ms`
 has no effect. `--max-fps 10` sends fewer frames, and `--method raw` uses raw frames with
-`--pacing-ms` here too. Both are also in the window, under "Sending". If the connection or the panel is too slow, the quality goes down first and then the
-frame rate, and the video stays in real time. `x870e-lcd-stream diag` shows the firmware's own counters,
+`--pacing-ms` here too. Both are also in the window, under "Sending". If the connection is too slow, the quality goes down first and then the
+frame rate; if the panel is, only the frame rate. The video stays in real time. `x870e-lcd-stream diag` shows the firmware's own counters,
 timings and clocks, also while another program streams. The tool knows version 2 of the stream's
 protocol; with another version it sends raw frames and says so. The first version
 of the custom firmware disturbed the picture with each frame on a real panel. Newer builds give the display
