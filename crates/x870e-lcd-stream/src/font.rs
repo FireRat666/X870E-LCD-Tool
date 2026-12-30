@@ -23,6 +23,13 @@ fn pack_font() -> MutexGuard<'static, Option<PackFont>> {
     PACK_FONT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// For tests that change the font, or need the same one for several pictures: all threads share it.
+#[cfg(test)]
+pub fn test_guard() -> MutexGuard<'static, ()> {
+    static FONT_IN_USE: Mutex<()> = Mutex::new(());
+    FONT_IN_USE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Selects the font of the dashboard, `None` for the built-in one.
 pub fn set_pack_font(font: Option<BitmapFont>) {
     *pack_font() = font.and_then(|font| {

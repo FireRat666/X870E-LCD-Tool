@@ -234,12 +234,13 @@ fn a_transfer_that_stops_is_cancelled() {
 
 #[test]
 fn a_very_slow_transfer_is_no_stop() {
-    // 250 KB need 1.25 s, longer than the panel waits for data.
+    // 212 KB need more than a second, longer than one transfer may take: smaller frames get through.
     let panel = Panel::new(|m| m.link_speed = 200);
     let run = play(&panel, 30, 30, 250_000);
     run.result.unwrap();
     let model = panel.model.lock().unwrap();
     assert_eq!((run.transport.failed, model.connections), (0, 1));
+    assert!(run.transport.rate.quality < Rate::WORST + 5);
     assert!(model.shown.len() > 20, "{}", model.shown.len());
 }
 
@@ -282,6 +283,38 @@ fn events_of_an_earlier_stream_are_ignored() {
     let model = panel.model.lock().unwrap();
     assert!(rate(&model, 2, 10) > 29.0);
     assert_eq!(model.modes, [[0x51, 0x20, 0], [0x51, 0x11, 0]], "the stream screen is not built again");
+}
+
+#[test]
+fn the_stream_screen_is_there_before_the_video_starts() {
+    let panel = Panel::new(|_| ());
+    let mut first = transport(&panel);
+    assert!(panel.clock.now() >= ms(300));
+    assert_eq!(first.send(&[1; FRAME]).unwrap(), Delivery::Sent);
+    drop(first);
+    // It is there already: no wait, and it is not built again.
+    let before = panel.clock.now();
+    let mut second = transport(&panel);
+    assert!(panel.clock.now() - before < ms(100));
+    assert_eq!(second.send(&[2; FRAME]).unwrap(), Delivery::Sent);
+    assert_eq!(panel.model.lock().unwrap().modes.len(), 1);
+}
+
+#[test]
+fn a_stream_can_start_right_after_another() {
+    // The screen of the first is still there for the question, the wait, or the first frames.
+    for late in (0..60).map(|n| n * 3) {
+        let panel = Panel::new(|m| m.leaves_late = ms(late));
+        let mut first = transport(&panel);
+        first.send(&[1; FRAME]).unwrap();
+        first.finish();
+        drop(first);
+        let start = panel.clock.now().as_millis() as u64;
+        play(&panel, 30, start.div_ceil(1000) + 4, 100_000).result.unwrap_or_else(|e| panic!("{late} ms: {e}"));
+        let model = panel.model.lock().unwrap();
+        assert!(model.shown.len() > 80, "{late} ms: {}", model.shown.len());
+        assert_eq!(model.modes.iter().filter(|m| m[1] == 0x20).count(), 2, "{late} ms");
+    }
 }
 
 #[test]
@@ -347,7 +380,6 @@ fn a_lost_still_picture_is_sent_again() {
         let model = panel.model.lock().unwrap();
         (model.accepted, model.shown.len())
     };
-    // The stream screen needs a moment, so the first announcements are refused.
     assert_eq!(still(|_| ()), (1, 1));
     assert_eq!(still(|m| m.bad = |n| n < 2), (3, 1));
     // Only the state shows that the newest event was lost.
@@ -443,11 +475,10 @@ fn the_last_picture_is_shown_before_the_stream_ends() {
         let shown = panel.model.lock().unwrap().shown.len();
         (shown, panel.clock.now())
     };
-    // The stream screen is not ready for the first announcements.
     assert_eq!(run(|_| (), false).0, 1);
     // Stopped by the user: no wait
     let (shown, time) = run(|_| (), true);
-    assert!(shown == 0 && time < ms(300), "{time:?}");
+    assert!(shown == 0 && time < ms(350), "{time:?}");
     // A panel that never takes it does not hold up the end for long.
     let (shown, time) = run(|m| m.busy = |_| true, false);
     assert!(shown == 0 && time < ms(6000), "{time:?}");

@@ -688,6 +688,7 @@ mod tests {
     /// One test for all of it, because the selected pack is shared by all threads.
     #[test]
     fn dashboard_uses_the_assets_of_the_pack() {
+        let _font = crate::font::test_guard();
         let mut plain = vec![0u8; BUFFER_SIZE];
         let mut data = DashboardData::default();
         data.slot1 = DashboardSection::None;

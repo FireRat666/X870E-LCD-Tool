@@ -158,6 +158,25 @@ fn a_slow_decoder_jumps_ahead() {
 }
 
 #[test]
+fn the_frames_of_a_jump_are_counted_exactly() {
+    let panel = Panel::slow();
+    let video = panel.video(30, u64::MAX, ms(50), true);
+    let (mut frame, mut taken) = (vec![0; FRAME], 0);
+    let mut too_many = Vec::new();
+    while panel.clock.now() < ms(30_000) {
+        panel.clock.sleep(ms(5));
+        if video.take(&mut frame).unwrap() == Taken::Frame {
+            taken += 1;
+            too_many.push((video.dropped() + taken) as i64 - number(&frame) as i64 - 1);
+        }
+    }
+    // A jump is counted when it begins, so the frame before it has them already.
+    let jumps = too_many.iter().filter(|n| **n != 0).count();
+    assert!((5..60).contains(&jumps), "{too_many:?}");
+    assert!(too_many.iter().all(|n| *n == 0 || *n > 5), "{too_many:?}");
+}
+
+#[test]
 fn the_last_frame_is_shown_and_then_the_stream_ends() {
     let panel = Panel::slow();
     let mut video = panel.video(60, 90, Duration::ZERO, true);
@@ -379,6 +398,7 @@ fn every_frame_of_a_test_pattern_is_another_picture() {
 
 #[test]
 fn a_test_pattern_covers_the_whole_picture() {
+    let _font = crate::font::test_guard();
     for pattern in ["vertical-split", "colorbars", "gradient", "other"] {
         let mut frames = [vec![0; FRAME_RAW_SIZE], vec![0x55; FRAME_RAW_SIZE]];
         for frame in &mut frames {

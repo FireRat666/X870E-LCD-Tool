@@ -384,7 +384,10 @@ fn pause(link: &mut dyn ReportLink, time: Duration) -> Result<()> {
 }
 
 fn command(link: &mut dyn ReportLink, packet: &Report, what: &'static str) -> Result<Report> {
-    let reply = request(link, packet, |_| true)?.ok_or(AnimationError::Silent(what))?;
+    // Replies to 7C repeat the request, except for "unknown command". A late one to another request
+    // says nothing about this one.
+    let fits = |r: &Report| packet[1] != CMD_ANIMATION || r[2] == 1 || r[3] == packet[2];
+    let reply = request(link, packet, fits)?.ok_or(AnimationError::Silent(what))?;
     match ReplyStatus::from_byte(reply[2]) {
         ReplyStatus::Ok => Ok(reply),
         _ => Err(AnimationError::Refused(what)),

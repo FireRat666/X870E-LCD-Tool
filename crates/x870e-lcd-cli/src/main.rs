@@ -431,10 +431,29 @@ fn parse_slot(text: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("the panel has the custom image slots 0 to {last}"))
 }
 
+/// The speed of a copy. Each part of it counts its own bytes, some of them from the beginning.
+#[derive(Default)]
+struct Speed {
+    /// Name of the part, bytes and time at its first look
+    first: Option<(&'static str, u32, Duration)>,
+    last: u32,
+}
+
+impl Speed {
+    /// Megabytes per second since the first look at this part
+    fn update(&mut self, part: &'static str, done: u32, now: Duration) -> f64 {
+        let same = self.first.filter(|first| first.0 == part && done >= self.last);
+        let (_, bytes, time) = *self.first.insert(same.unwrap_or((part, done, now)));
+        self.last = done;
+        let seconds = now.saturating_sub(time).as_secs_f64();
+        if seconds > 0.0 { f64::from(done - bytes) / 1e6 / seconds } else { 0.0 }
+    }
+}
+
 fn run_backup(output: &Path) -> Result<()> {
     let mut device = LcdDevice::open_for(Feature::FlashBackup).context("Failed to connect to LCD panel")?;
     println!("Copying the preload image to {}", output.display());
-    let (start, mut first) = (Instant::now(), None);
+    let (start, mut speed) = (Instant::now(), Speed::default());
     let result = backup_preload(&mut device, output, &mut |progress| {
         let (text, done, total) = match progress {
             Progress::Resumed(done) => {
@@ -446,9 +465,7 @@ fn run_backup(output: &Path) -> Result<()> {
         };
         // Every 16th block, about once per megabyte
         if done % 0x10_0000 == 0 || done == total {
-            let first = *first.get_or_insert((done, start.elapsed()));
-            let seconds = (start.elapsed() - first.1).as_secs_f64();
-            let speed = if seconds > 0.0 { f64::from(done.saturating_sub(first.0)) / 1e6 / seconds } else { 0.0 };
+            let speed = speed.update(text, done, start.elapsed());
             print!(
                 "\r\x1b[K{text} {:.1} of {:.1} MB ({} %), {speed:.1} MB/s",
                 f64::from(done) / 1e6,
@@ -459,7 +476,7 @@ fn run_backup(output: &Path) -> Result<()> {
         }
     });
     println!();
-    if result.is_err() && first.is_some() {
+    if result.is_err() && speed.first.is_some() {
         eprintln!("The backup is not complete. The same command continues where it stopped.");
     }
     result.context("No backup was made")?;
@@ -551,6 +568,18 @@ mod tests {
             assert_eq!(path(other).as_os_str(), other);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_part_of_a_copy_has_its_own_speed() {
+        let (mut speed, s) = (Speed::default(), Duration::from_secs);
+        assert_eq!(speed.update("read", 20_000_000, s(5)), 0.0);
+        assert_eq!(speed.update("read", 26_000_000, s(7)), 3.0);
+        assert_eq!(speed.update("compared", 1_000_000, s(8)), 0.0);
+        assert_eq!(speed.update("compared", 5_000_000, s(10)), 2.0);
+        // Compared once more, after a wrong checksum
+        assert_eq!(speed.update("compared", 1_000_000, s(11)), 0.0);
+        assert_eq!(speed.update("compared", 2_000_000, s(12)), 1.0);
     }
 
     #[test]

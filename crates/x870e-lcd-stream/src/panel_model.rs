@@ -74,6 +74,10 @@ pub struct Model {
     /// Whether it answers the query for its screen
     pub tells_screen: bool,
 
+    /// It shows its stream screen for this long after it was told to show another one.
+    pub leaves_late: Duration,
+    leaving: Option<(Duration, Report)>,
+
     screen: [u8; 3],
     screen_from: Option<Duration>,
     receiving: Option<Frame>,
@@ -119,6 +123,8 @@ impl Model {
             last_seq: 0,
             lose_state: |_| false,
             tells_screen: true,
+            leaves_late: Duration::ZERO,
+            leaving: None,
             screen: [0x14, 0, 0],
             screen_from: None,
             receiving: None,
@@ -244,6 +250,9 @@ impl Model {
                 }
             }
         }
+        if let Some((_, r)) = self.leaving.take_if(|(at, _)| *at <= now) {
+            self.change_screen(now, &r);
+        }
         if self.receiving.as_ref().is_some_and(|f| now.saturating_sub(f.last_data) > ms(500)) {
             let frame = self.receiving.take().unwrap();
             self.event(now, &frame, 1, 0x12);
@@ -256,16 +265,25 @@ impl Model {
         self.replies.push_back(report);
     }
 
+    fn change_screen(&mut self, now: Duration, r: &Report) {
+        self.screen = [r[2], r[3], r[4]];
+        self.drop_waiting(now, 0x14);
+        if let Some(d) = self.drawing.take() {
+            self.event(now, &d.frame, 1, 0x14);
+        }
+        self.screen_from = (r[2] == 0x20).then_some(now + ms(300));
+    }
+
     fn command(&mut self, now: Duration, r: &Report) {
         match (r[0], r[1], r[2]) {
             (0xec, 0x51, mode) => {
                 self.modes.push([r[1], r[2], r[3]]);
-                self.screen = [r[2], r[3], r[4]];
-                self.drop_waiting(now, 0x14);
-                if let Some(d) = self.drawing.take() {
-                    self.event(now, &d.frame, 1, 0x14);
+                self.leaving = None;
+                if mode != 0x20 && !self.leaves_late.is_zero() {
+                    self.leaving = Some((now + self.leaves_late, *r));
+                } else {
+                    self.change_screen(now, r);
                 }
-                self.screen_from = (mode == 0x20).then_some(now + ms(300));
             }
             (0xec, 0xd0, _) if self.tells_screen => {
                 let [screen, a, b] = self.screen;
@@ -319,8 +337,13 @@ impl Model {
     }
 
     fn announce(&mut self, now: Duration, r: &Report) {
-        self.announcements += 1;
         let length = u32::from_le_bytes(r[3..7].try_into().unwrap()) as usize;
+        if length == 0 {
+            // Only asks for the screen, which the firmware checks before the length. Not counted
+            let reason = if self.screen_from.is_none_or(|t| now < t) { 1 } else { 2 };
+            return self.reply(&[0xec, 0x7f, 2, 0, 0, 0, 0, r[7], r[8], self.free() as u8, reason]);
+        }
+        self.announcements += 1;
         assert!(r[9..18].iter().all(|b| *b == 0), "a whole frame has no flags and no rectangle");
         let (status, reason) = if !self.memory_ok {
             (2, 0x09)
@@ -450,13 +473,14 @@ impl PanelLink for ModelLink {
             (model.stall)(model.transfers - 1)
         };
         let sent = if stalls { data.len() / 2 } else { data.len() };
-        let time = {
+        let (sent, time) = {
             let mut model = self.model()?;
+            let sent = sent.min((model.link_speed * timeout.as_millis() as u64) as usize);
             let time = Duration::from_micros(sent as u64 * 1000 / model.link_speed);
             // Data comes all the time until then, so the panel does not give up.
             let frame = model.receiving.as_mut().expect("data without an accepted announcement");
             frame.last_data = self.clock.now() + time;
-            time
+            (sent, time)
         };
         self.clock.sleep(time);
         let now = self.clock.now();
@@ -471,7 +495,7 @@ impl PanelLink for ModelLink {
         } else {
             model.receiving = Some(frame);
             drop(model);
-            self.clock.sleep(timeout);
+            self.clock.sleep(timeout.saturating_sub(time));
         }
         Ok(sent)
     }

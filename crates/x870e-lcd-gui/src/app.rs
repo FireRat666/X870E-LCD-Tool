@@ -424,7 +424,10 @@ impl App {
             // The tool has no command for it.
             View::Warning => return,
             View::Off => {
-                self.before_off = self.on_panel.filter(|v| *v != View::Off);
+                // Off twice still comes back to the view before the first.
+                if self.on_panel != Some(View::Off) {
+                    self.before_off = self.on_panel;
+                }
                 self.send(Command::Mode(DisplayMode::Off));
             }
         }
@@ -1203,6 +1206,20 @@ mod tests {
         app.events.send(loaded(1, 1));
         app.handle_events(&ctx);
         assert_eq!(app.crop.as_ref().unwrap().slot, 2);
+    }
+
+    #[test]
+    fn off_twice_still_comes_back_to_the_view_before() {
+        let (mut app, _) = app();
+        app.show(View::Wallpaper(3));
+        app.show(View::Off);
+        app.show(View::Off);
+        app.turn_on();
+        assert_eq!(app.on_panel, Some(View::Wallpaper(3)));
+        app.on_panel = None;
+        app.show(View::Off);
+        app.turn_on();
+        assert_eq!(app.on_panel, Some(app.monitor_view()));
     }
 
     #[test]

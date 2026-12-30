@@ -275,11 +275,10 @@ fn play(mut decoder: impl FrameDecoder, frame_size: usize, shared: &Shared, cloc
                 match decoder.seek(target) {
                     Ok(done) => {
                         jumped = done;
-                        if let (true, Some(previous)) = (done, previous) {
-                            let interval = position.saturating_sub(previous).as_secs_f64();
-                            if interval > 0.0 {
-                                shared.slot().dropped += ((target - position).as_secs_f64() / interval) as u64;
-                            }
+                        if done && !interval.is_zero() {
+                            // The frames between this one and the one at the target
+                            let steps = (target - position).as_secs_f64() / interval.as_secs_f64();
+                            shared.slot().dropped += (steps.round() as u64).saturating_sub(1);
                         }
                     }
                     Err(e) => {

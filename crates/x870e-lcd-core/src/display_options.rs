@@ -82,9 +82,20 @@ pub fn set_display_options(
     let before = current_screen(link)?.filter(|screen| screen[0] != SCREEN_OFF);
 
     let reply = request(link, &packet, |_| true)?;
-    if !reply.is_some_and(|r| r[2] == 0) {
-        return Err(LcdError::Panel("it did not take the display settings".into()));
+    let failed = || LcdError::Panel("it did not take the display settings".into());
+    match reply {
+        Some(r) if r[2] == 0 => keep_screen(link, &packet, before),
+        Some(_) => Err(failed()),
+        // Perhaps it took them all the same, and only the answer is missing.
+        None => {
+            let _ = keep_screen(link, &packet, before);
+            Err(failed())
+        }
     }
+}
+
+/// Shows the screen from before again if the panel turns it off because of `packet`.
+fn keep_screen(link: &mut dyn ReportLink, packet: &Report, before: Option<[u8; 3]>) -> Result<(), LcdError> {
     let Some(before) = before else { return Ok(()) };
     if packet[RUNNING_SCREEN] != SCREEN_OFF && packet[STANDBY_SCREEN] != SCREEN_OFF {
         return Ok(());
@@ -121,6 +132,8 @@ mod tests {
         /// What the mainboard said last, or that it said nothing
         pc_runs: bool,
         silent: bool,
+        /// It takes a change without an answer.
+        silent_change: bool,
         shown: Vec<[u8; 3]>,
         saved: u32,
         replies: VecDeque<Report>,
@@ -132,7 +145,7 @@ mod tests {
             options[5..12].copy_from_slice(&[70, 0, 0, 0, 70, 0x14, 0]);
             options[12] = 1; // the second animation at the start
             options[15..17].copy_from_slice(&[70, standby_screen]);
-            Self { options, screen: [0x11, 1, 4], pc_runs, silent: false, shown: vec![], saved: 0, replies: VecDeque::new() }
+            Self { options, screen: [0x11, 1, 4], pc_runs, silent: false, silent_change: false, shown: vec![], saved: 0, replies: VecDeque::new() }
         }
     }
 
@@ -160,7 +173,7 @@ mod tests {
                 }
                 other => panic!("unexpected command {other:02x}"),
             }
-            if !self.silent {
+            if !self.silent && !(self.silent_change && r[1] == 0x5c) {
                 self.replies.push_back(reply);
             }
             Ok(())
@@ -186,6 +199,15 @@ mod tests {
             set_display_options(&mut panel, Some(40), None).unwrap();
             assert_eq!((panel.screen, panel.shown.len()), ([0x11, 1, 4], 0));
         }
+    }
+
+    #[test]
+    fn a_change_without_an_answer_keeps_the_screen_on_too() {
+        let mut panel = Panel::new(false, 0);
+        panel.silent_change = true;
+        let error = set_display_options(&mut panel, Some(40), None).unwrap_err().to_string();
+        assert!(error.contains("did not take"), "{error}");
+        assert_eq!((panel.screen, panel.shown.len()), ([0x11, 1, 4], 1));
     }
 
     #[test]

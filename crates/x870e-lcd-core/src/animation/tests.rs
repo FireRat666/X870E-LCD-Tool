@@ -273,6 +273,39 @@ fn a_choice_without_an_answer_is_taken_back() {
 }
 
 #[test]
+fn a_late_reply_does_not_hide_a_refusal() {
+    /// Answers a choice with the late reply to a question for the state, and then with a refusal
+    struct Late(std::collections::VecDeque<Report>);
+    impl ReportLink for Late {
+        fn write_report(&mut self, packet: &Report) -> std::result::Result<(), LcdError> {
+            assert_eq!(packet[1..3], [0x7c, 3]);
+            for bytes in [[0xec, 0x7c, 0, 1], [0xec, 0x7c, 2, 3]] {
+                let mut report = [0; 65];
+                report[..4].copy_from_slice(&bytes);
+                self.0.push_back(report);
+            }
+            Ok(())
+        }
+        fn read_report(&mut self, _: Duration) -> std::result::Result<Option<Report>, LcdError> {
+            Ok(self.0.pop_front())
+        }
+    }
+    impl PanelLink for Late {
+        fn write_bulk(&mut self, _: &[u8], _: Duration) -> std::result::Result<usize, LcdError> {
+            unreachable!()
+        }
+        fn read_bulk(&mut self, _: &mut [u8], _: Duration) -> std::result::Result<usize, LcdError> {
+            unreachable!()
+        }
+    }
+    let capabilities = Animations::connect(&mut PanelModel::new(|_| {})).unwrap().capabilities;
+    let mut link = Late(Default::default());
+    let mut panel = Animations { link: &mut link, capabilities, changed: None };
+    let error = panel.set_power(Some(1), None, false, &mut go).unwrap_err();
+    assert!(matches!(error, AnimationError::Refused("use these animations")), "{error}");
+}
+
+#[test]
 fn a_busy_storage_is_not_the_last_word() {
     let mut model = PanelModel::new(|m| m.busy_loads = 2);
     *model.file(Slot::avi(1)) = Some(avi());

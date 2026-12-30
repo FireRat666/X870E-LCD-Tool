@@ -204,6 +204,8 @@ pub struct JpegTransport<L> {
     last_news: Duration,
     rate: Rate,
     last_start: Duration,
+    /// The stream screen was there already, or so the panel said: it was not asked for.
+    screen_found: bool,
     /// When the stream screen was asked for
     screen_requested: Duration,
     /// No frame was accepted since then.
@@ -250,6 +252,7 @@ impl<L: PanelLink> JpegTransport<L> {
             last_news: now,
             rate: Rate::new(now),
             last_start: now,
+            screen_found: false,
             screen_requested: now,
             screen_pending: true,
             screen_left: false,
@@ -266,7 +269,32 @@ impl<L: PanelLink> JpegTransport<L> {
             lost_events: 0,
         };
         transport.begin(link, capabilities).context("Could not start the JPEG stream")?;
+        transport.wait_for_screen()?;
         Ok(transport)
+    }
+
+    /// Waits until the panel shows its stream screen, so that a video that starts afterwards misses
+    /// nothing. The panel refuses a frame without data in any case, but tells whether that is because
+    /// of the screen. If the time is not enough, the first frame gives the error.
+    fn wait_for_screen(&mut self) -> Result<()> {
+        while self.link.is_some() && self.clock.now() - self.screen_requested < SCREEN_TIMEOUT {
+            let seq = self.next_seq;
+            self.next_seq = seq.wrapping_add(1);
+            self.write(&packet_announce(0, seq));
+            let reason = self.wait_for(REPLY_TIMEOUT, |_, input| match input {
+                Input::Announced(reply) if reply.seq == seq => Some(reply.reason),
+                _ => None,
+            })?;
+            match reason {
+                Some(Reason::SCREEN) => {
+                    self.ask_for_screen();
+                    self.clock.sleep(RETRY);
+                }
+                Some(_) => break,
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// Shows the stream screen of a panel that was just opened.
@@ -284,7 +312,8 @@ impl<L: PanelLink> JpegTransport<L> {
         // and frames announced just after it are lost. All frames sent here are whole ones, so
         // the first one is good in both cases.
         let stream_screen = protocol::packet_set_mode(DisplayMode::FrameStream);
-        if query_screen(&mut link)? != Some(stream_screen[2]) {
+        let found = query_screen(&mut link)? == Some(stream_screen[2]);
+        if !found {
             link.write_report(&stream_screen)?;
         }
         let now = self.clock.now();
@@ -295,12 +324,30 @@ impl<L: PanelLink> JpegTransport<L> {
         self.last_news = now;
         self.next_seq = ledger.last.wrapping_add(1);
         self.rate.restart(now);
+        self.screen_found = found;
         self.screen_requested = now;
         self.screen_pending = true;
         (self.errors, self.silences, self.broken, self.stuck) = (0, 0, 0, 0);
         self.unplugged = None;
         self.link = Some(link);
         Ok(())
+    }
+
+    /// Asks for the stream screen after all if it was only the rest of an earlier stream: the panel
+    /// tells the old screen for a moment after it was told to show another one.
+    fn ask_for_screen(&mut self) {
+        let Some(link) = self.link.as_mut().filter(|_| self.screen_found) else { return };
+        let packet = protocol::packet_set_mode(DisplayMode::FrameStream);
+        let result = match query_screen(link) {
+            Ok(Some(screen)) if screen != packet[2] => link.write_report(&packet),
+            Ok(_) => return,
+            Err(e) => Err(e),
+        };
+        self.screen_found = false;
+        self.screen_requested = self.clock.now();
+        if let Err(e) = result {
+            self.disconnected(e);
+        }
     }
 
     /// Forgets the link after an error. The next frames try to connect again.
@@ -575,6 +622,7 @@ impl<L: PanelLink> JpegTransport<L> {
                 if self.clock.now() - self.screen_requested >= SCREEN_TIMEOUT {
                     bail!("The panel does not show its stream screen");
                 }
+                self.ask_for_screen();
             }
             (ReplyStatus::Refused | ReplyStatus::NotStarted, reason) => bail!("The panel refused a frame: {reason}"),
             // It accepted a frame, but neither that nor the cancellation came through.
@@ -627,6 +675,10 @@ impl<L: PanelLink> JpegTransport<L> {
     /// would take the next frame's data for it.
     fn end_broken_transfer(&mut self, seq: u16) -> Result<()> {
         self.broken += 1;
+        if self.broken > 1 {
+            // No accident: perhaps the link is too slow for this size.
+            self.rate.quality = (self.rate.quality / 2).max(5);
+        }
         self.write(&packet_cancel());
         self.ask_state()?;
         let open = self.in_flight.iter().any(|f| f.seq == seq);
