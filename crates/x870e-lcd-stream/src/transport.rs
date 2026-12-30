@@ -92,11 +92,12 @@ pub fn open(method: Method) -> Result<(Box<dyn FrameTransport>, Mode)> {
     let Some(capabilities) = capabilities else {
         return Ok((Box::new(PanelTransport::new(device)?), mode));
     };
+    let port = device.port();
     let transport = JpegTransport::new(
         device,
         capabilities,
-        // The model is checked again each time the panel comes back
-        Box::new(|| LcdDevice::open_for(Feature::Streaming)),
+        // Only this panel: another one must not get the pictures without a new start.
+        Box::new(move || LcdDevice::open_again(Feature::Streaming, port.as_ref().ok_or(x870e_lcd_core::LcdError::NoPanel)?)),
         Box::new(encode_frame),
         Box::new(SystemClock::new()),
     )?;

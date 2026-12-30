@@ -14,7 +14,7 @@ pub mod jpeg_stream;
 pub mod image;
 pub mod catalog;
 
-pub use device::{check_feature, Feature, HidChannel, LcdDevice, LcdError};
+pub use device::{check_feature, Feature, HidChannel, LcdDevice, LcdError, UsbPort};
 pub use display_options::DisplayOptions;
 pub use rusb::Error as UsbError;
 pub use protocol::{

@@ -450,11 +450,19 @@ impl PanelLink for ModelLink {
             (model.stall)(model.transfers - 1)
         };
         let sent = if stalls { data.len() / 2 } else { data.len() };
-        let speed = self.model()?.link_speed;
-        self.clock.sleep(Duration::from_micros(sent as u64 * 1000 / speed));
+        let time = {
+            let mut model = self.model()?;
+            let time = Duration::from_micros(sent as u64 * 1000 / model.link_speed);
+            // Data comes all the time until then, so the panel does not give up.
+            let frame = model.receiving.as_mut().expect("data without an accepted announcement");
+            frame.last_data = self.clock.now() + time;
+            time
+        };
+        self.clock.sleep(time);
         let now = self.clock.now();
         let mut model = self.model()?;
-        let mut frame = model.receiving.take().expect("data without an accepted announcement");
+        // Given up in the meantime, for example because of another screen
+        let Some(mut frame) = model.receiving.take() else { return Ok(0) };
         frame.data.extend_from_slice(&data[..sent]);
         frame.last_data = now;
         assert!(frame.data.len() <= frame.length, "more data than announced");

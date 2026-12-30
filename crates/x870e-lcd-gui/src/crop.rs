@@ -44,7 +44,7 @@ impl Framing {
 
 pub struct CropWindow {
     name: String,
-    slot: u8,
+    pub slot: u8,
     image: Arc<DynamicImage>,
     source: egui::TextureHandle,
     framing: Framing,

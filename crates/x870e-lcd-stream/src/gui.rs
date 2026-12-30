@@ -59,13 +59,23 @@ struct SelectedSource {
     image: Option<(Option<Arc<image::DynamicImage>>, MediaConfig)>,
     dashboard_drawn: Option<Instant>,
     pattern_frame: u32,
-    /// Last value of the player's counter of dropped frames
-    video_dropped: Option<u64>,
+    /// Number of the player's playback and the last value of its counter of dropped frames
+    video_dropped: Option<(u64, u64)>,
 }
 
 impl SelectedSource {
     fn new(config: Arc<Mutex<SharedStreamConfig>>, video: Arc<Mutex<VideoPlayer>>) -> Self {
         Self { config, video, shown: None, image: None, dashboard_drawn: None, pattern_frame: 0, video_dropped: None }
+    }
+}
+
+/// Dropped frames since the last look. Both are the number of a playback and its counter, which
+/// starts again with each file and each change of the settings.
+fn newly_dropped(before: Option<(u64, u64)>, (playback, dropped): (u64, u64)) -> u64 {
+    match before {
+        Some((same, before)) if same == playback => dropped.saturating_sub(before),
+        Some(_) => dropped,
+        None => 0,
     }
 }
 
@@ -93,11 +103,9 @@ impl FrameSource for SelectedSource {
                 if switched {
                     video.show_again();
                 }
-                let dropped = video.dropped();
-                let before = self.video_dropped.replace(dropped).unwrap_or(dropped);
-                // The counter starts again with each file and each change of the settings.
-                let new = if dropped < before { dropped } else { dropped - before };
-                stats.dropped.fetch_add(new, Ordering::Relaxed);
+                let dropped = (video.playback_number(), video.dropped());
+                let before = self.video_dropped.replace(dropped);
+                stats.dropped.fetch_add(newly_dropped(before, dropped), Ordering::Relaxed);
                 // A video that ended stays on the screen.
                 return Ok(match video.take(frame)? {
                     Taken::End => Taken::Nothing,
@@ -1016,6 +1024,16 @@ impl eframe::App for StreamGuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_frames_of_a_new_playback_all_count() {
+        assert_eq!(newly_dropped(None, (1, 9)), 0);
+        assert_eq!(newly_dropped(Some((1, 9)), (1, 12)), 3);
+        // Also when it has more than the one before already
+        assert_eq!(newly_dropped(Some((1, 9)), (2, 12)), 12);
+        assert_eq!(newly_dropped(Some((1, 9)), (2, 4)), 4);
+        assert_eq!(newly_dropped(Some((1, 9)), (1, 0)), 0, "closed");
+    }
 
     /// One redraw of a window with only the slider
     fn slider(

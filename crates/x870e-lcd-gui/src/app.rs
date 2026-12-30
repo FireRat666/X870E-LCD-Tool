@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use image::RgbImage;
 
-use x870e_lcd_assets::{pack, packs_dir, roles, AssetPack, PackInfo, Skin};
+use x870e_lcd_assets::{pack, packs_dir, roles, PackInfo, Skin};
 use x870e_lcd_core::animation::{FileKind, Slot};
 use x870e_lcd_core::{
     process_image, DisplayMode, FitMode, HwLayout, LcdModel, SensorMetric, SlotCatalog,
@@ -202,6 +202,8 @@ pub struct App {
     pub quality: u8,
     pub image_path: Option<PathBuf>,
     pub crop: Option<CropWindow>,
+    /// Counts the pictures for the crop window: only the last one that was asked for is used.
+    image_request: u64,
     /// An upload or erase is running.
     pub busy: bool,
     /// That job is one of the animations, which can be cancelled.
@@ -300,6 +302,7 @@ impl App {
             quality: 92,
             image_path: None,
             crop: None,
+            image_request: 0,
             busy: false,
             animation_running: false,
             progress: None,
@@ -488,7 +491,9 @@ impl App {
 
     pub fn open_image(&mut self, path: PathBuf, slot: u8) {
         self.image_path = Some(path.clone());
-        self.events.run(move || worker::load_image(&path, slot));
+        self.image_request += 1;
+        let number = self.image_request;
+        self.events.run(move || worker::load_image(&path, slot, number));
     }
 
     pub fn pick_image(&self, slot: u8) {
@@ -515,8 +520,7 @@ impl App {
         let number = self.skin_request;
         self.events.run(move || {
             let skin = match &id {
-                Some(id) => AssetPack::open(&dir.join(id))
-                    .map(|pack| (Arc::new(Skin::from_pack(&pack)), worker::load_gallery(&pack)))
+                Some(id) => worker::read_pack(&dir.join(id), |pack| (Arc::new(Skin::from_pack(pack)), worker::load_gallery(pack)))
                     .map_err(|e| format!("The pack \"{id}\" cannot be used: {e}")),
                 None => Ok((Arc::new(Skin::built_in()), Vec::new())),
             };
@@ -625,6 +629,10 @@ impl App {
                         self.own.reload_names();
                     }
                 }
+                Event::ScreenUnknown => {
+                    self.on_panel = None;
+                    self.own.on_panel = Some(worker::UNKNOWN_FILE);
+                }
                 Event::AnimationInfo(info) => self.own.set_info(info),
                 Event::AnimationDone { text, warning, shown } => {
                     self.busy = false;
@@ -666,7 +674,8 @@ impl App {
     fn handle_window_event(&mut self, event: WindowEvent, ctx: &egui::Context) {
         match event {
             WindowEvent::ImagePicked { path, slot } => self.open_image(path, slot),
-            WindowEvent::ImageLoaded { name, slot, image, shown } => {
+            WindowEvent::ImageLoaded { number, .. } if number != self.image_request => {}
+            WindowEvent::ImageLoaded { name, slot, image, shown, .. } => {
                 self.crop = Some(CropWindow::new(ctx, name, slot, image, shown, self.quality));
             }
             WindowEvent::CropPreview { of, image, kilobytes } => {
@@ -692,8 +701,11 @@ impl App {
             }
             WindowEvent::Converting(text) => self.own.conversion = text,
             WindowEvent::Converted(result) => {
+                // Cancel can be pressed when the conversion is just done. A made-up file is none.
+                let cancelled = self.own.converting && self.own.cancel_conversion.load(Ordering::Relaxed);
                 (self.own.converting, self.own.loading) = (false, false);
                 match result {
+                    Ok(_) if cancelled => self.say("Cancelled."),
                     Ok(file) => self.use_own(file),
                     Err(Some(error)) => self.fail(error),
                     Err(None) => self.say("Cancelled."),
@@ -1157,6 +1169,51 @@ mod tests {
         app.events.send(Event::Window(WindowEvent::Converted(Err(None))));
         app.handle_events(&ctx);
         assert_eq!((app.busy, app.progress.as_deref(), app.own.converting), (true, Some("Uploading..."), false));
+    }
+
+    #[test]
+    fn a_conversion_that_was_cancelled_at_its_end_gives_no_file() {
+        let (mut app, ctx) = app();
+        let converted = || Event::Window(WindowEvent::Converted(crate::animations::OwnFile::made_up().map_err(Some)));
+        app.own.cancel_conversion.store(true, Ordering::Relaxed);
+        app.own.converting = true;
+        app.events.send(converted());
+        app.handle_events(&ctx);
+        assert_eq!((app.own.file.is_none(), app.own.converting), (true, false));
+        assert_eq!(app.message.as_ref().unwrap().text, "Cancelled.");
+        // The made-up file is no conversion, so an old cancel does not count.
+        app.events.send(converted());
+        app.handle_events(&ctx);
+        assert!(app.own.file.is_some());
+    }
+
+    #[test]
+    fn only_the_last_picture_opens_the_crop_window() {
+        let (mut app, ctx) = app();
+        let loaded = |number, slot| {
+            let image = Arc::new(image::DynamicImage::new_rgb8(8, 8));
+            let shown = worker::color_image(&image.to_rgb8());
+            Event::Window(WindowEvent::ImageLoaded { number, name: "a".into(), slot, image, shown })
+        };
+        app.image_request = 2;
+        app.events.send(loaded(1, 1));
+        app.handle_events(&ctx);
+        assert!(app.crop.is_none());
+        app.events.send(loaded(2, 2));
+        app.events.send(loaded(1, 1));
+        app.handle_events(&ctx);
+        assert_eq!(app.crop.as_ref().unwrap().slot, 2);
+    }
+
+    #[test]
+    fn a_screen_that_a_failed_job_changed_is_unknown() {
+        let (mut app, ctx) = app();
+        app.on_panel = Some(View::Wallpaper(1));
+        app.events.send(Event::ScreenUnknown);
+        app.events.send(Event::JobFailed("not saved".into()));
+        app.handle_events(&ctx);
+        assert_eq!((app.on_panel, app.own.on_panel), (None, Some(worker::UNKNOWN_FILE)));
+        assert_eq!(app.message.as_ref().unwrap().text, "not saved");
     }
 
     #[test]

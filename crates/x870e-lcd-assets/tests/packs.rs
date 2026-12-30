@@ -229,7 +229,14 @@ fn the_selection_is_remembered() {
     select_pack(&packs, Some("mine")).unwrap();
     assert_eq!(selected_pack(&packs).as_deref(), Some("mine"));
     assert!(select_pack(&packs, Some("../x")).is_err());
+    // The new choice cannot be written: the old one stays.
+    let part = dir.0.join(format!("data/selected-pack.{}.part", std::process::id()));
+    std::fs::create_dir(&part).unwrap();
+    assert!(select_pack(&packs, Some("other")).is_err());
+    assert_eq!(selected_pack(&packs).as_deref(), Some("mine"));
+    std::fs::remove_dir(&part).unwrap();
     select_pack(&packs, None).unwrap();
+    assert_eq!(std::fs::read_dir(dir.0.join("data")).unwrap().count(), 1, "nothing is left over");
     assert_eq!(selected_pack(&packs), None);
     dir.write("data/selected-pack", "../x");
     assert_eq!(selected_pack(&packs), None);

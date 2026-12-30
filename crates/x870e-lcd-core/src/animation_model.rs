@@ -61,6 +61,8 @@ pub struct PanelModel {
     /// Background (on, type, slot), S0 (on, slot), S5 (on, slot), as command `7C` has them
     pub choice: [u8; 7],
     pub saved: Option<[u8; 7]>,
+    /// It takes no choice that is to be saved.
+    pub refuse_save: bool,
     pub blocked: bool,
     /// So many choices are taken without an answer.
     pub mute_choices: u32,
@@ -101,6 +103,7 @@ impl PanelModel {
             unplug_after: None,
             choice: [0; 7],
             saved: None,
+            refuse_save: false,
             blocked: false,
             screen: [0x14, 0, 0],
             commands: Vec::new(),
@@ -254,7 +257,7 @@ impl PanelModel {
             3 => choose(&mut choice, 3, &r[4..8]),
             _ => false,
         };
-        if !good || r[3] > 1 {
+        if !good || r[3] > 1 || (r[3] == 1 && self.refuse_save) {
             return self.report(&[0xec, 0x7c, 2, r[2]]);
         }
         self.choice = choice;

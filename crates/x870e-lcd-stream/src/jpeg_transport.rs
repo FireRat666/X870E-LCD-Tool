@@ -336,7 +336,7 @@ impl<L: PanelLink> JpegTransport<L> {
             Err(e) => debug!("Not yet: {e}"),
         }
         if self.unplugged.is_some_and(|since| self.clock.now() - since > RECONNECT_TIMEOUT) {
-            bail!("The panel was unplugged and did not come back");
+            bail!("The panel was unplugged and did not come back at the same USB port");
         }
         Ok(false)
     }

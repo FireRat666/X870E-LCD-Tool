@@ -222,13 +222,15 @@ struct Loaded {
 pub struct VideoPlayer {
     clock: Box<dyn Clock>,
     video: Option<Loaded>,
+    /// Counts the playbacks: each file and each change of the settings has a new one.
+    playbacks: u64,
     playing: bool,
     visible: bool,
 }
 
 impl VideoPlayer {
     pub fn new(clock: &dyn Clock) -> Self {
-        Self { clock: clock.for_thread(), video: None, playing: true, visible: true }
+        Self { clock: clock.for_thread(), video: None, playbacks: 0, playing: true, visible: true }
     }
 
     /// Plays a file from the beginning.
@@ -243,6 +245,7 @@ impl VideoPlayer {
         let decoder = FfmpegDecoder::open(&path, &config, info, start)?;
         let playback = Playback::start(decoder, FRAME_RAW_SIZE, &*self.clock);
         self.video = Some(Loaded { path, config, info, playback });
+        self.playbacks += 1;
         self.update_paused();
         Ok(())
     }
@@ -309,6 +312,11 @@ impl VideoPlayer {
     /// Exchanges `frame` for the newest frame, if there is a new one.
     pub fn take(&self, frame: &mut Vec<u8>) -> Result<Taken> {
         self.video.as_ref().map_or(Ok(Taken::Nothing), |v| v.playback.take(frame))
+    }
+
+    /// Number of the playback that [`Self::dropped`] is about
+    pub fn playback_number(&self) -> u64 {
+        self.playbacks
     }
 
     pub fn dropped(&self) -> u64 {

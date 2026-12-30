@@ -6,9 +6,10 @@
 //! for Update Mode, and only after 60 s of working USB is it taken back. A crash on purpose
 //! during the trial must therefore bring the panel back as 0b05:1c82.
 
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 use crate::confirm::{wants_stock, Console};
 use crate::device::Bus;
@@ -251,6 +252,19 @@ fn wait_for_start(bus: &dyn Bus, stock: &Image) -> Result<()> {
 fn command(stock: &Image) -> String {
     let sudo = if cfg!(unix) { "sudo " } else { "" };
     format!("{sudo}{} {}", program(), shell_word(&stock.name))
+}
+
+/// Refuses paths that [`command`] could not show as they are, because they are not UTF-8.
+pub fn check_paths(stock: &Path, program: Option<&Path>) -> Result<()> {
+    for path in [Some(stock), program].into_iter().flatten() {
+        ensure!(
+            path.to_str().is_some(),
+            "{}: this path is not valid UTF-8, so the tool could not show a command that repairs the \
+             panel. Rename the file or directory. Nothing was sent",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// This program as the shell finds it: it need not be in the PATH.

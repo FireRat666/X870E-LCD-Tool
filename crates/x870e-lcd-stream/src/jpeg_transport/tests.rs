@@ -233,6 +233,17 @@ fn a_transfer_that_stops_is_cancelled() {
 }
 
 #[test]
+fn a_very_slow_transfer_is_no_stop() {
+    // 250 KB need 1.25 s, longer than the panel waits for data.
+    let panel = Panel::new(|m| m.link_speed = 200);
+    let run = play(&panel, 30, 30, 250_000);
+    run.result.unwrap();
+    let model = panel.model.lock().unwrap();
+    assert_eq!((run.transport.failed, model.connections), (0, 1));
+    assert!(model.shown.len() > 20, "{}", model.shown.len());
+}
+
+#[test]
 fn a_panel_without_state_replies_is_opened_again() {
     let panel = Panel::new(|m| {
         m.lose_reply = |n| (60..200).contains(&n);

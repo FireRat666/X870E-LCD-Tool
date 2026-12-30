@@ -156,7 +156,11 @@ fn load(cli: &Cli) -> Result<Job> {
     // Anything whole is let through here, because Job::new says clearly what it is instead of stock
     let any = Policy { allow_custom: true, allow_no_recovery: true };
     let stock = cli.stock.as_deref().map(|path| read(path, any)).transpose()?;
-    Job::new(cli, image, stock)
+    let job = Job::new(cli, image, stock)?;
+    if let (Some(_), Some(path)) = (job.way_back(), &cli.stock) {
+        guided::check_paths(path, std::env::current_exe().ok().as_deref())?;
+    }
+    Ok(job)
 }
 
 /// Asks the user, brings the panel into Update Mode where needed and writes the image.

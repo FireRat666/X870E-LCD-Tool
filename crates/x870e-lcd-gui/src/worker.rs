@@ -105,6 +105,8 @@ pub enum Event {
     /// A job of the animations has put another file in this slot, or only removed the old one. It
     /// can still fail.
     SlotChanged(Slot),
+    /// A job that will fail may have changed what the panel shows.
+    ScreenUnknown,
     /// The panel's answer. An error: it has no animations.
     AnimationInfo(Result<AnimationInfo, String>),
     /// A job of the animations is over. `warning`: what went wrong on this computer.
@@ -116,8 +118,9 @@ pub enum Event {
 
 pub enum WindowEvent {
     ImagePicked { path: std::path::PathBuf, slot: u8 },
-    /// `shown` is a copy small enough for a texture.
-    ImageLoaded { name: String, slot: u8, image: Arc<DynamicImage>, shown: egui::ColorImage },
+    /// `shown` is a copy small enough for a texture. `number`: that of the request, so that a late
+    /// answer to an old one can be told
+    ImageLoaded { number: u64, name: String, slot: u8, image: Arc<DynamicImage>, shown: egui::ColorImage },
     /// `of`: the picture of the window that asked for it
     CropPreview { of: Arc<DynamicImage>, image: egui::ColorImage, kilobytes: usize },
     FirmwarePicked(std::path::PathBuf),
@@ -431,17 +434,19 @@ fn animation_job(
             warning = Some(format!("But the list on this computer cannot be saved: {e}"));
         }
     };
+    // The panel can show the file although a later step failed, such as saving the choice.
+    let unknown = |_: &AnimationError| events.send(Event::ScreenUnknown);
     let (text, shown) = match job {
         AnimationJob::Look => return Ok(None),
         AnimationJob::Upload { slot, title, data, place, save, file } => {
             panel.upload(slot, &data, step)?;
             remember(slot, Change::Stored { title: &title, data: &data });
             events.send(Event::SlotChanged(slot));
-            show_animation(panel, slot, place, save, step)?;
+            show_animation(panel, slot, place, save, step).inspect_err(unknown)?;
             (format!("Stored in {slot} and on the panel{}.", saved(save)), Some(Shown { slot, place, file }))
         }
         AnimationJob::Show { slot, place, save, file } => {
-            show_animation(panel, slot, place, save, step)?;
+            show_animation(panel, slot, place, save, step).inspect_err(unknown)?;
             (format!("On the panel: {slot}{}.", saved(save)), Some(Shown { slot, place, file }))
         }
         AnimationJob::BuiltInBackground { save } => {
@@ -449,9 +454,9 @@ fn animation_job(
             (format!("The monitor has its built-in background again{}.", saved(save)), None)
         }
         AnimationJob::Power { running, standby, save, file } => {
-            panel.set_power(running, standby, save, step)?;
             // The last one that was shown before saving is still there.
             let shown = standby.or(running).filter(|_| save);
+            panel.set_power(running, standby, save, step).inspect_err(|e| if shown.is_some() { unknown(e) })?;
             let shown = shown.map(|n| Shown { slot: Slot::avi(n), place: Place::FullScreen, file });
             (format!("Used from the next start or change of the power state{}.", saved(save)), shown)
         }
@@ -576,12 +581,12 @@ pub fn start_preview(ctx: egui::Context) -> (Sender<PreviewRequest>, Receiver<Pr
 }
 
 /// Reads a picture for the crop window.
-pub fn load_image(path: &std::path::Path, slot: u8) -> WindowEvent {
+pub fn load_image(path: &std::path::Path, slot: u8, number: u64) -> WindowEvent {
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     match image::open(path) {
         Ok(image) => {
             let shown = image.thumbnail(image.width().min(1600), image.height().min(1600)).to_rgb8();
-            WindowEvent::ImageLoaded { name, slot, image: Arc::new(image), shown: color_image(&shown) }
+            WindowEvent::ImageLoaded { number, name, slot, image: Arc::new(image), shown: color_image(&shown) }
         }
         Err(e) => WindowEvent::Nothing(Some(format!("{name} cannot be read: {e}"))),
     }
@@ -592,6 +597,14 @@ pub struct GalleryItem {
     pub name: String,
     /// The small picture and the size of the original.
     pub picture: Result<(egui::ColorImage, [u32; 2]), String>,
+}
+
+/// Opens a pack and reads it with `read`. An error too if the pack is gone at the end: `read` leaves
+/// out what it cannot find.
+pub fn read_pack<T>(dir: &std::path::Path, read: impl FnOnce(&AssetPack) -> T) -> x870e_lcd_assets::Result<T> {
+    let found = read(&AssetPack::open(dir)?);
+    AssetPack::open(dir)?;
+    Ok(found)
 }
 
 /// Reads all images of a pack, whatever they are called.
@@ -638,6 +651,41 @@ mod tests {
         assert_eq!(sizes(0), ([208, 3], [621, 10]));
         assert_eq!(sizes(1), ([20, 30], [20, 30]));
         assert!(gallery[2].picture.is_err());
+    }
+
+    #[test]
+    fn a_pack_that_disappears_while_it_is_read_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("x870e-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pack.json"), r#"{"format": "x870e-lcd-assets", "version": 1, "name": "t"}"#).unwrap();
+        assert_eq!(read_pack(&dir, |pack| pack.manifest.name.clone()).unwrap(), "t");
+        assert!(read_pack(&dir, |_| std::fs::remove_dir_all(&dir).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_choice_that_is_not_saved_tells_that_the_screen_changed() {
+        let (slot, place) = (Slot::avi(2), Place::Behind(HwLayout::Triple, 2));
+        let show = |save| AnimationJob::Show { slot, place, save, file: 7 };
+        let power = |save| AnimationJob::Power { running: Some(2), standby: None, save, file: 7 };
+        for (job, refuse_save, fails, unknown) in [
+            (show(true), true, true, true),
+            (show(false), true, false, false),
+            (power(true), true, true, true),
+            (power(true), false, false, false),
+            // Refused before anything is shown
+            (AnimationJob::Power { running: None, standby: None, save: true, file: 7 }, true, true, false),
+        ] {
+            let mut model = PanelModel::new(|m| m.refuse_save = refuse_save);
+            *model.file(slot) = Some(movie().to_vec());
+            let (events, rx) = Events::new(&egui::Context::default());
+            let result = run_animation(LcdModel::Extreme, &mut model, job, &AtomicBool::new(false), &events, None);
+            assert_eq!(result.is_err(), fails);
+            let events: Vec<_> = rx.try_iter().collect();
+            let at = events.iter().position(|e| matches!(e, Event::ScreenUnknown));
+            assert_eq!(at.is_some(), unknown);
+            // The answer about the background comes later, and corrects it.
+            assert!(at < events.iter().position(|e| matches!(e, Event::AnimationInfo(_))));
+        }
     }
 
     /// Does a job on a model and returns its answer about the panel and the end of the job.

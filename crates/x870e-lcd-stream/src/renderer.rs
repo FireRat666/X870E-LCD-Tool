@@ -608,7 +608,9 @@ pub fn render_pattern(pattern_name: &str, frame_count: u32, buffer: &mut [u8]) {
             ];
             let col_w = WIDTH / 7;
             for i in 0..7 {
-                fill_rect_bgra(buffer, i * col_w, 0, col_w, HEIGHT - 180, colors[i]);
+                // The last one goes to the edge: 720 is no multiple of 7.
+                let width = if i == 6 { WIDTH - 6 * col_w } else { col_w };
+                fill_rect_bgra(buffer, i * col_w, 0, width, HEIGHT - 180, colors[i]);
             }
             fill_rect_bgra(buffer, 0, HEIGHT - 180, WIDTH, 180, [0x20, 0x20, 0x20, 0xff]);
             // Two lines: on one the number would be outside of the picture, and each frame the same.

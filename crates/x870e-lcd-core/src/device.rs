@@ -102,6 +102,27 @@ fn choose_panel(devices: &[(u16, u16, i32)]) -> Option<(usize, LcdModel)> {
     })
 }
 
+/// Where a panel is plugged in: the bus and the ports of the hubs. It stays the same when the panel
+/// restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbPort(u8, Vec<u8>);
+
+impl UsbPort {
+    fn of(device: &rusb::Device<rusb::GlobalContext>) -> Option<Self> {
+        Some(Self(device.bus_number(), device.port_numbers().ok()?))
+    }
+}
+
+/// Refuses all but a single panel at this port. With a second one, nobody knows whether the
+/// control channel and the bulk channel would belong to the same.
+fn check_same_panel(found: &[Option<UsbPort>], port: &UsbPort, product: u16) -> Result<(), LcdError> {
+    match found {
+        [] => Err(LcdError::NotFound(ASUS_VENDOR_ID, product)),
+        [Some(only)] if only == port => Ok(()),
+        _ => Err(LcdError::Panel("it is not clear whether this is the same panel as before".into())),
+    }
+}
+
 /// Opens the HID control channel of the panel, unless its model does not have the feature.
 /// Other programs can use the channel at the same time.
 fn open_hid(feature: Option<Feature>) -> Result<(hidapi::HidDevice, LcdModel), LcdError> {
@@ -191,6 +212,25 @@ impl LcdDevice {
     /// Like [`Self::open`], but refuses a panel without the feature before it is opened.
     pub fn open_for(feature: Feature) -> Result<Self, LcdError> {
         Self::open_with(Some(feature))
+    }
+
+    /// Where this panel is plugged in, if the system tells
+    pub fn port(&self) -> Option<UsbPort> {
+        UsbPort::of(&self.usb_handle.device())
+    }
+
+    /// Like [`Self::open_for`], but only the Extreme's panel that was at this port before.
+    pub fn open_again(feature: Feature, port: &UsbPort) -> Result<Self, LcdError> {
+        let product = LcdModel::Extreme.product_id();
+        let is_panel = |device: &rusb::Device<_>| {
+            device.device_descriptor().is_ok_and(|d| d.vendor_id() == ASUS_VENDOR_ID && d.product_id() == product)
+        };
+        let found: Vec<_> = rusb::devices()?.iter().filter(is_panel).map(|d| UsbPort::of(&d)).collect();
+        check_same_panel(&found, port, product)?;
+        let device = Self::open_for(feature)?;
+        // It can have changed since then.
+        check_same_panel(&[device.port()], port, product)?;
+        Ok(device)
     }
 
     fn open_with(feature: Option<Feature>) -> Result<Self, LcdError> {
@@ -505,6 +545,19 @@ mod tests {
         let [a, b, c] = OTHERS;
         assert_eq!(choose_panel(&[a, b, EXTREME, c]), Some((2, LcdModel::Extreme)));
         assert_eq!(choose_panel(&[a, b, c, GLACIAL]), Some((3, LcdModel::Glacial)));
+    }
+
+    #[test]
+    fn only_the_same_panel_is_opened_again() {
+        let port = |bus, ports: &[u8]| Some(UsbPort(bus, ports.to_vec()));
+        let before = UsbPort(8, vec![9]);
+        let check = |found: &[Option<UsbPort>]| check_same_panel(found, &before, 0x1c83);
+        assert!(check(&[port(8, &[9])]).is_ok());
+        assert!(matches!(check(&[]), Err(LcdError::NotFound(0x0b05, 0x1c83))));
+        for other in [port(8, &[9, 1]), port(1, &[9]), None] {
+            assert!(check(&[other.clone()]).is_err());
+            assert!(check(&[port(8, &[9]), other]).is_err());
+        }
     }
 
     #[test]

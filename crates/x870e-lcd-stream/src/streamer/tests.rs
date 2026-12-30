@@ -378,6 +378,17 @@ fn every_frame_of_a_test_pattern_is_another_picture() {
 }
 
 #[test]
+fn a_test_pattern_covers_the_whole_picture() {
+    for pattern in ["vertical-split", "colorbars", "gradient", "other"] {
+        let mut frames = [vec![0; FRAME_RAW_SIZE], vec![0x55; FRAME_RAW_SIZE]];
+        for frame in &mut frames {
+            crate::renderer::render_pattern(pattern, 1, frame);
+        }
+        assert!(frames[0] == frames[1], "{pattern} leaves something of the picture before");
+    }
+}
+
+#[test]
 fn an_unchanged_picture_is_only_refreshed() {
     let panel = Panel { seconds: 100, ..Panel::slow() };
     let mut still = |frame: &mut Vec<u8>, _: &StreamerStats| {

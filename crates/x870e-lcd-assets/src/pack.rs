@@ -377,7 +377,8 @@ pub fn selected_pack(packs_dir: &Path) -> Option<String> {
     check_pack_id(&id).is_ok().then_some(id)
 }
 
-/// Remembers the selected pack; `None` for the built-in assets.
+/// Remembers the selected pack; `None` for the built-in assets. Other programs see the old choice
+/// or the new one, and an error leaves the old one.
 pub fn select_pack(packs_dir: &Path, id: Option<&str>) -> Result<()> {
     let file = selection_file(packs_dir);
     let io = |source| AssetError::Io { path: file.clone(), source };
@@ -387,7 +388,17 @@ pub fn select_pack(packs_dir: &Path, id: Option<&str>) -> Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    std::fs::write(&file, id.unwrap_or_default()).map_err(io)
+    let part = packs_dir.with_file_name(format!("selected-pack.{}.part", std::process::id()));
+    let write = || {
+        let mut out = std::fs::File::create(&part)?;
+        std::io::Write::write_all(&mut out, id.unwrap_or_default().as_bytes())?;
+        out.sync_all()?;
+        std::fs::rename(&part, &file)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        io(e)
+    })
 }
 
 /// A directory in [`packs_dir`].

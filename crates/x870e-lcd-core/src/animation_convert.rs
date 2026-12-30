@@ -414,9 +414,13 @@ mod tests {
             .args(["-f", "lavfi", "-i", "sine=d=2", "-c:v", "mjpeg", "-c:a", "pcm_s16le", "-shortest"])
             .arg(&input)
             .status();
-        if !made.is_ok_and(|s| s.success()) {
-            eprintln!("skipped: no ffmpeg");
-            return;
+        match made {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: no ffmpeg");
+                fs::remove_dir_all(&dir).unwrap();
+                return;
+            }
+            made => assert!(made.unwrap().success(), "ffmpeg could not make the video"),
         }
         let whole = convert_video(&input, &output, &Options::default(), &mut |_| true).unwrap();
         let limits = Limits { max_file: whole.size * 2 / 3, ..Limits::default() };

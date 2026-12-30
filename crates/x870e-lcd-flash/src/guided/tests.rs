@@ -420,6 +420,20 @@ fn commands_can_be_copied_with_any_path() {
     assert!(lost(&stock).contains(&format!("{sudo}{} 'a b.bin' --catch", program())));
 }
 
+#[cfg(unix)]
+#[test]
+fn paths_that_no_command_can_show_are_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let good = Path::new("/a/b c.bin");
+    let bad = Path::new(std::ffi::OsStr::from_bytes(b"/a/\xff.bin"));
+    check_paths(good, Some(good)).unwrap();
+    check_paths(good, None).unwrap();
+    for (stock, program) in [(bad, good), (good, bad)] {
+        let error = check_paths(stock, Some(program)).unwrap_err().to_string();
+        assert!(error.contains("Nothing was sent"), "{error}");
+    }
+}
+
 #[test]
 fn panel_that_cannot_be_opened() {
     let bus = SimBus::new(&[GOOD_START], CRASH_TO_UPDATE).with(|s| s.cannot_open = true);
