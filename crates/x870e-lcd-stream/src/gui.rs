@@ -139,7 +139,7 @@ pub struct StreamGuiApp {
     source_thumb_tex: Option<egui::TextureHandle>,
 
     /// Position the user drags the video to
-    seek_to: Option<f32>,
+    seek_to: Option<f64>,
 
     pacing_ms: u64,
     /// Lets the user select a wait that may tear
@@ -367,16 +367,9 @@ impl StreamGuiApp {
         let Some((position, duration)) = self.video_player.lock().ok().and_then(|player| player.position()) else {
             return;
         };
-        let mut seconds = self.seek_to.unwrap_or(position.as_secs_f32());
-        let slider = Slider::new(&mut seconds, 0.0..=duration.as_secs_f32()).fixed_decimals(1).suffix(" s").text("Position");
-        let response = ui.add(slider);
-        if response.dragged() {
-            self.seek_to = Some(seconds);
-        } else if response.drag_stopped() || response.changed() {
-            // Each seek starts ffmpeg again, so only once.
-            self.seek_to = None;
+        if let Some(target) = position_slider(ui, position, duration, &mut self.seek_to).1 {
             if let Ok(mut player) = self.video_player.lock() {
-                player.seek(Duration::from_secs_f32(seconds.max(0.0)));
+                player.seek(target);
             }
         }
     }
@@ -511,6 +504,29 @@ impl StreamGuiApp {
         self.media_path = Some(path);
         self.status_message = "Image loaded successfully".to_string();
     }
+}
+
+/// The slider for the position in a video, and where to go if the user has moved it.
+/// `seek_to` keeps the place while it is being dragged.
+fn position_slider(
+    ui: &mut egui::Ui,
+    position: Duration,
+    duration: Duration,
+    seek_to: &mut Option<f64>,
+) -> (egui::Response, Option<Duration>) {
+    // The slider rounds its value and calls that a change. With a rounded one only the user makes one.
+    let rounded = (position.as_secs_f64() * 10.0).round() / 10.0;
+    let mut seconds = seek_to.unwrap_or(rounded);
+    let slider = Slider::new(&mut seconds, 0.0..=duration.as_secs_f64()).fixed_decimals(1).suffix(" s").text("Position");
+    let response = ui.add(slider);
+    if response.dragged() {
+        *seek_to = Some(seconds);
+    } else if response.drag_stopped() || response.changed() {
+        // Each seek starts ffmpeg again, so only once.
+        *seek_to = None;
+        return (response, Some(Duration::from_secs_f64(seconds.max(0.0))));
+    }
+    (response, None)
 }
 
 impl eframe::App for StreamGuiApp {
@@ -998,6 +1014,101 @@ impl eframe::App for StreamGuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One redraw of a window with only the slider
+    fn slider(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        position: Duration,
+        duration: Duration,
+        seek_to: &mut Option<f64>,
+    ) -> (Rect, Option<Duration>) {
+        let mut result = None;
+        let input = egui::RawInput { events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (response, target) = position_slider(ui, position, duration, seek_to);
+                result = Some((response.rect, target));
+            });
+        });
+        result.unwrap()
+    }
+
+    #[test]
+    fn only_the_user_moves_the_position() {
+        let ctx = egui::Context::default();
+        let mut seek_to = None;
+        // Every millisecond up to an end that is not round
+        let duration = Duration::from_micros(12_033_333);
+        for ms in (0..12_033).map(Duration::from_millis).chain([duration]) {
+            assert_eq!(slider(&ctx, vec![], ms, duration, &mut seek_to).1, None, "at {ms:?}");
+        }
+
+        let at = Duration::from_millis(1234);
+        let rect = slider(&ctx, vec![], at, duration, &mut seek_to).0;
+        let place = |x: f32| Pos2::new(rect.left() + x, rect.center().y);
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: place(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let mut targets = vec![];
+        for event in [
+            egui::Event::PointerMoved(place(20.0)),
+            button(20.0, true),
+            egui::Event::PointerMoved(place(40.0)),
+            egui::Event::PointerMoved(place(60.0)),
+            button(60.0, false),
+        ] {
+            targets.push(slider(&ctx, vec![event], at, duration, &mut seek_to).1);
+        }
+        assert!(targets[..4].iter().all(Option::is_none), "{targets:?}");
+        assert!(targets[4].unwrap() > Duration::from_secs(4), "{targets:?}");
+        assert_eq!((slider(&ctx, vec![], at, duration, &mut seek_to).1, seek_to), (None, None));
+    }
+
+    /// Plays the files of `X870E_VIDEOS` (separated by `:`) or a made-up one while the window is
+    /// drawn, as the program does. Needs ffmpeg: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_video_goes_on_while_the_window_is_drawn() {
+        let made_up = std::env::temp_dir().join(format!("x870e-lcd-stream-play-{}.mp4", std::process::id()));
+        let files: Vec<PathBuf> = match std::env::var("X870E_VIDEOS") {
+            Ok(files) => files.split(':').map(PathBuf::from).collect(),
+            Err(_) => {
+                let made = std::process::Command::new("ffmpeg")
+                    .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=6"])
+                    .arg(&made_up)
+                    .status();
+                assert!(made.unwrap().success());
+                vec![made_up.clone()]
+            }
+        };
+        for file in files {
+            let ctx = egui::Context::default();
+            let mut app = StreamGuiApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None, true, None);
+            app.mode = StreamMode::Media;
+            app.load_media_file(file.clone(), &ctx);
+            let position = |app: &StreamGuiApp| app.video_player.lock().unwrap().position().unwrap().0;
+            let mut frame = vec![0; FRAME_RAW_SIZE];
+            let mut frames = 0;
+            // From the first picture on
+            let mut start = None;
+            let begin = Instant::now();
+            while start.is_none_or(|s: Instant| s.elapsed() < Duration::from_secs(3)) {
+                assert!(begin.elapsed() < Duration::from_secs(20), "no picture of {}", file.display());
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.position_slider(ui));
+                });
+                if app.video_player.lock().unwrap().take(&mut frame).unwrap() == Taken::Frame {
+                    frames += 1;
+                    start.get_or_insert_with(Instant::now);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!("{}: {frames} pictures, now at {:?}", file.display(), position(&app));
+            assert!(frames > 70 && position(&app).abs_diff(Duration::from_secs(3)) < Duration::from_millis(500));
+        }
+        let _ = std::fs::remove_file(made_up);
+    }
 
     /// Needs ffmpeg: `cargo test -- --ignored`.
     #[test]
