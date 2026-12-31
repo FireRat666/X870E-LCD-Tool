@@ -113,7 +113,9 @@ impl Rate {
         if time < Self::WINDOW {
             return;
         }
-        if self.sent < 4 {
+        // Too few to tell anything, as from an image or with a low limit of the frame rate, unless
+        // sending them took most of the time.
+        if self.sent < 4 && self.transfer < time.mul_f32(0.7) {
             return self.restart(now);
         }
         let interval = refresh * self.divisor;

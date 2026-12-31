@@ -470,7 +470,9 @@ Every custom image needs `--stock FILE` with the official firmware 0109. The fil
 sudo ./target/release/x870e-lcd-flash custom.bin --allow-custom --stock ALDR4-S7R7-0109.bin
 ```
 
-Before you start: stop all programs that use the panel (GUI, telemetry service, streaming), switch off automatic suspend, and leave the power on until the tool is done. The image is flashed once, and the tool waits until the panel starts it. Then leave PC and panel on for two minutes.
+Before you start: stop all programs that use the panel (GUI, telemetry service, streaming), switch off automatic suspend, and leave the power on until the tool is done. The image is flashed once. If it has the recovery marker, the tool then waits until the panel starts it. Leave PC and panel on for two minutes after that.
+
+For an image without the marker (`--no-recovery-i-accept-the-risk`) the tool does not wait: when it ends without an error, the flash is complete, but that does not show that the firmware starts. Look at the panel, or for `0b05:1c83` in `lsusb`.
 
 Ctrl-C or a closed terminal does not stop a flash that is being written: the tool finishes it first.
 

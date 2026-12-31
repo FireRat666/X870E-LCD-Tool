@@ -101,7 +101,12 @@ pub struct OwnState {
     /// The chosen file, and why the panel cannot take it as it is
     pub source: Option<PathBuf>,
     pub problem: Option<String>,
+    /// The file in the preview
     pub file: Option<OwnFile>,
+    /// It is this computer's copy of a slot's file, only for looking at it.
+    is_copy: bool,
+    /// The file that the user chose, while the preview has such a copy
+    chosen: Option<OwnFile>,
     /// The slot of the panel that has this file, as far as this window knows
     pub file_slot: Option<Slot>,
     /// Counts the files, so that an old one is not taken for a new one
@@ -140,6 +145,8 @@ impl OwnState {
             source: None,
             problem: None,
             file: None,
+            is_copy: false,
+            chosen: None,
             file_slot: None,
             number: 0,
             loading: false,
@@ -200,6 +207,11 @@ impl OwnState {
         self.file_slot = self.file_slot.filter(|s| *s != slot);
     }
 
+    /// The file for an upload: the user's own one, also while the preview shows another
+    fn to_upload(&self) -> Option<&OwnFile> {
+        self.chosen.as_ref().or(self.file.as_ref())
+    }
+
     /// The number of the preview's file if it is the one in this slot
     fn number_in(&self, slot: Slot) -> u32 {
         if self.file.is_some() && self.file_slot == Some(slot) { self.number } else { UNKNOWN_FILE }
@@ -252,7 +264,7 @@ impl App {
             Ok(file) => self.use_own(file),
             Err(problem) => {
                 self.own.problem = Some(problem);
-                self.own.file = None;
+                (self.own.file, self.own.chosen, self.own.is_copy) = (None, None, false);
             }
         }
     }
@@ -260,6 +272,31 @@ impl App {
     pub fn use_own(&mut self, file: OwnFile) {
         self.own.loading = false;
         self.own.problem = None;
+        (self.own.chosen, self.own.is_copy) = (None, false);
+        self.preview_own(file);
+    }
+
+    /// The answer to [`Self::preview_slot`]. The user's own file stays the one for the upload.
+    pub fn slot_loaded(&mut self, slot: Slot, copy: OwnFile) {
+        if slot != self.own.slot {
+            return; // another one was selected meanwhile
+        }
+        if !std::mem::replace(&mut self.own.is_copy, true) {
+            self.own.chosen = self.own.file.take();
+        }
+        self.preview_own(copy);
+        self.own.file_slot = Some(slot);
+    }
+
+    /// Puts the user's own file back into the preview.
+    fn preview_chosen(&mut self) {
+        if let Some(file) = self.own.chosen.take() {
+            self.own.is_copy = false;
+            self.preview_own(file);
+        }
+    }
+
+    fn preview_own(&mut self, file: OwnFile) {
         if file.info.kind == FileKind::Jpeg {
             self.own.behind = true;
         }
@@ -288,6 +325,8 @@ impl App {
             start: seconds(self.own.start),
             length: (self.own.length > 0.0).then(|| seconds(self.own.length)),
             limits: self.own.limits(),
+            // Only this program uses the name of the result.
+            overwrite: true,
         };
         let dir = if self.demo { std::env::temp_dir() } else { config_dir().join("animations") };
         self.events.run(move || {
@@ -299,7 +338,7 @@ impl App {
         });
     }
 
-    fn animation_job(&mut self, text: &str, job: AnimationJob) {
+    pub fn animation_job(&mut self, text: &str, job: AnimationJob) {
         self.start_job(text.to_string());
         self.animation_running = true;
         self.own.cancel_job = Arc::default();
@@ -308,6 +347,7 @@ impl App {
     }
 
     pub fn upload_own(&mut self) {
+        self.preview_chosen();
         let Some(file) = &self.own.file else { return };
         let (title, data) = (file.title.clone(), file.data.clone());
         let (slot, place, file) = (self.own.slot, self.place(), self.own.number);
@@ -372,6 +412,7 @@ impl App {
                         }
                     });
                     let busy = self.own.converting.then_some("It is being converted");
+                    let busy = busy.or(self.own.loading.then_some("Wait until the file is ready"));
                     if primary_button(ui, "Convert", busy) {
                         self.convert_own();
                     }
@@ -463,20 +504,23 @@ impl App {
                 }
             });
             let filled = info.storage.is_filled(slot);
-            let file = self.own.file.as_ref();
+            let file = self.own.to_upload();
             let no_file = match file {
                 None => Some("Choose a file first"),
                 Some(f) if f.info.kind != slot.kind => Some("The file is of another kind than the slot"),
                 _ if self.own.converting => Some("Wait for the conversion"),
+                _ if self.own.chosen.is_none() && self.own.is_copy && self.own.file_slot == Some(slot) => {
+                    Some("This file is in the slot already")
+                }
                 _ => None,
             };
             row(ui, "Upload", |ui| {
                 if primary_button(ui, &format!("Upload to slot {} and show", slot.number), blocked.or(no_file)) {
                     self.upload_own();
                 }
-                if let (Some(file), None) = (&self.own.file, no_file) {
+                if let (Some(file), None) = (self.own.to_upload(), no_file) {
                     let minutes = file.info.size as f64 * 25.0 / 1e6 / 60.0;
-                    hint(ui, format!("takes about {} min", minutes.ceil()));
+                    hint(ui, format!("{}, takes about {} min", shorten(&file.title, 30), minutes.ceil()));
                 }
             });
             if filled && no_file.is_none() {
@@ -541,8 +585,15 @@ impl App {
     fn preview_slot(&mut self, slot: Slot) {
         let path = match slot.kind {
             FileKind::Avi if self.own.names.slots.contains_key(&slot.number) => self.own.names.path(slot.number),
-            FileKind::Jpeg if self.catalog.is_occupied(slot.number) => self.catalog.picture_path(slot.number),
-            _ => return,
+            // The demo has entries, but the files belong to the real panel.
+            FileKind::Jpeg if !self.demo && self.catalog.is_occupied(slot.number) => self.catalog.picture_path(slot.number),
+            // Nothing to see there: back to the user's own file, if it can go into this slot.
+            _ => {
+                if self.own.chosen.as_ref().is_some_and(|f| f.info.kind == slot.kind) {
+                    self.preview_chosen();
+                }
+                return;
+            }
         };
         let limits = self.own.limits();
         self.events.run(move || match OwnFile::open_copy(&path, slot.kind, &limits) {
@@ -597,7 +648,7 @@ fn convert(
     std::fs::create_dir_all(dir).map_err(|e| Some(format!("{}: {e}", dir.display())))?;
     let output = dir.join(name);
     let result = if picture {
-        convert_picture(input, &output, options.fit, &options.limits)
+        convert_picture(input, &output, options)
     } else {
         convert_video(input, &output, options, &mut |attempt| progress(attempt.to_string()))
     };
@@ -677,6 +728,51 @@ mod tests {
         assert_eq!((info.state.load, info.state.choice.background), (LoadState::Ready, Some(Slot::avi(2))));
         let shown = until(&rx, |e| if let Event::AnimationDone { shown, .. } = e { shown } else { None });
         assert_eq!((shown.slot, shown.file), (Slot::avi(2), 7));
+    }
+
+    #[test]
+    fn a_look_at_a_slot_does_not_change_the_file_for_the_upload() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx), Some(LcdModel::Extreme), None);
+        let file = |title: &str| {
+            static MOVIE: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+            let data = MOVIE.get_or_init(|| OwnFile::made_up().unwrap().data);
+            OwnFile::new(title.into(), data.to_vec(), &Limits::default()).unwrap()
+        };
+        let titles = |app: &App| {
+            let title = |f: Option<&OwnFile>| f.map(|f| f.title.clone()).unwrap_or_default();
+            (title(app.own.file.as_ref()), title(app.own.to_upload()))
+        };
+        let expect = |shown: &str, upload: &str| (shown.to_string(), upload.to_string());
+        app.use_own(file("mine"));
+        for (n, title) in [(4, "old 4"), (5, "old 5")] {
+            app.own.slot = Slot::avi(n);
+            app.slot_loaded(Slot::avi(n), file(title));
+            assert_eq!(titles(&app), expect(title, "mine"));
+            assert_eq!(app.own.file_slot, Some(Slot::avi(n)));
+        }
+        app.slot_loaded(Slot::avi(4), file("late"));
+        assert_eq!(titles(&app), expect("old 5", "mine"));
+        // A slot without a copy
+        app.own.slot = Slot::avi(6);
+        app.preview_slot(Slot::avi(6));
+        assert_eq!((titles(&app), app.own.file_slot), (expect("mine", "mine"), None));
+
+        // The upload brings it back into the preview.
+        app.slot_loaded(Slot::avi(6), file("old 6"));
+        app.upload_own();
+        assert_eq!(titles(&app), expect("mine", "mine"));
+        // Also after an upload it is still the user's file.
+        app.own.file_slot = Some(Slot::avi(6));
+        app.own.slot = Slot::avi(4);
+        app.slot_loaded(Slot::avi(4), file("old 4"));
+        assert_eq!(titles(&app), expect("old 4", "mine"));
+
+        app.use_own(file("new"));
+        assert_eq!(titles(&app), expect("new", "new"));
+        app.slot_loaded(Slot::avi(4), file("old 4"));
+        app.own_loaded("bad".into(), Err("bad".into()));
+        assert_eq!(titles(&app), expect("", ""));
     }
 
     #[test]

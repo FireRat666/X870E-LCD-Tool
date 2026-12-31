@@ -98,7 +98,7 @@ pub enum Event {
     Sensors(TelemetrySnapshot),
     Progress(String),
     /// The job that `Progress` was about is over, with an error or not.
-    Uploaded { slot: u8, picture: Arc<RgbImage> },
+    Uploaded { entry: SlotEntry, picture: Arc<RgbImage> },
     Erased { slot: u8 },
     JobFailed(String),
     PreloadCopied(std::path::PathBuf),
@@ -194,15 +194,18 @@ fn run_demo(model: LcdModel, rx: &Receiver<Command>, events: &Events) {
             Command::Upload(upload) => {
                 events.send(Event::Progress(format!("Uploading to slot {} (demo)...", upload.slot)));
                 std::thread::sleep(Duration::from_secs(1));
-                match encode_to_jpeg(&upload.picture, upload.quality) {
-                    Ok(jpeg) => *panel.file(Slot::jpeg(upload.slot)) = Some(jpeg),
+                let entry = match encode_to_jpeg(&upload.picture, upload.quality) {
+                    Ok(jpeg) => {
+                        let entry = SlotEntry::new(upload.slot, &upload.title, jpeg.len());
+                        *panel.file(Slot::jpeg(upload.slot)) = Some(jpeg);
+                        entry
+                    }
                     Err(e) => {
                         events.send(Event::JobFailed(format!("The picture cannot be encoded: {e}")));
                         continue;
                     }
-                }
-                let (slot, picture) = (upload.slot, Arc::new(upload.picture));
-                events.send(Event::Uploaded { slot, picture });
+                };
+                events.send(Event::Uploaded { entry, picture: Arc::new(upload.picture) });
             }
             Command::Erase(slot) => {
                 *panel.file(Slot::jpeg(slot)) = None;
@@ -317,10 +320,10 @@ fn run_command(panel: &mut LcdDevice, command: Command, events: &Events) -> Resu
             panel.upload_and_display_jpeg(&jpeg, slot)?;
             let picture = DynamicImage::ImageRgb8(picture);
             let entry = SlotEntry::new(slot, &title, jpeg.len());
-            if let Err(e) = SlotCatalog::load().add_slot(entry, &picture) {
+            if let Err(e) = SlotCatalog::load().add_slot(entry.clone(), &picture) {
                 events.send(Event::Failed(format!("The list of images cannot be saved: {e}")));
             }
-            events.send(Event::Uploaded { slot, picture: Arc::new(picture.into_rgb8()) });
+            events.send(Event::Uploaded { entry, picture: Arc::new(picture.into_rgb8()) });
             Ok(())
         }
         Command::Erase(slot) => {
@@ -374,13 +377,17 @@ fn run_animation(
         !cancel.load(Ordering::Relaxed)
     };
     let look = matches!(job, AnimationJob::Look);
-    let target = if let AnimationJob::Upload { slot, .. } = &job { Some(*slot) } else { None };
+    let target = match &job {
+        AnimationJob::Upload { slot, .. } | AnimationJob::Erase(slot) => Some(*slot),
+        _ => None,
+    };
     let result = animation_job(&mut panel, job, &mut step, keep, events);
     // Also after an error: a failed upload changes what is stored.
     let info = panel.state().and_then(|state| Ok((state, panel.storage()?)));
     match info {
         Ok((state, storage)) => {
-            // An upload that failed can have removed the file that was there.
+            // An upload that failed can have removed the file that was there, and an erase can have
+            // worked although its answer is missing.
             if let Some(slot) = target.filter(|slot| result.is_err() && !storage.is_filled(*slot)) {
                 if let Some(Err(e)) = keep.map(|keep| keep(slot, Change::Erased)) {
                     tracing::warn!("The list on this computer cannot be saved: {e}");
@@ -777,6 +784,22 @@ mod tests {
                 slot: Slot::avi(2), title: "a".into(), data: movie(), place, save: false, file: 7,
             };
             run_animation(LcdModel::Extreme, &mut model, upload, &AtomicBool::new(false), &events, None).unwrap_err();
+            let changed = rx.try_iter().any(|e| matches!(e, Event::SlotChanged(slot) if slot == Slot::avi(2)));
+            assert_eq!((changed, model.file(Slot::avi(2)).is_none()), (gone, gone));
+        }
+    }
+
+    #[test]
+    fn an_erase_without_an_answer_forgets_the_file_only_if_it_is_gone() {
+        for gone in [false, true] {
+            let mut model = PanelModel::new(|m| {
+                m.mute_erase = gone;
+                m.silent = (!gone).then_some(0x73);
+            });
+            *model.file(Slot::avi(2)) = Some(vec![1; 1000]);
+            let (events, rx) = Events::new(&egui::Context::default());
+            let erase = AnimationJob::Erase(Slot::avi(2));
+            run_animation(LcdModel::Extreme, &mut model, erase, &AtomicBool::new(false), &events, None).unwrap_err();
             let changed = rx.try_iter().any(|e| matches!(e, Event::SlotChanged(slot) if slot == Slot::avi(2)));
             assert_eq!((changed, model.file(Slot::avi(2)).is_none()), (gone, gone));
         }

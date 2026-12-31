@@ -319,10 +319,15 @@ impl App {
         }
     }
 
-    fn thumbnail(&mut self, ctx: &egui::Context, slot: u8) -> Option<egui::TextureHandle> {
+    pub fn thumbnail(&mut self, ctx: &egui::Context, slot: u8) -> Option<egui::TextureHandle> {
         let path = self.catalog.thumbnail_path(slot);
+        // The files belong to the real panel, not to the demo.
+        let demo_picture = self.demo.then(|| self.pictures.get(&slot).cloned().flatten());
         let load = || {
-            let image = image::open(path).ok()?.to_rgb8();
+            let image = match demo_picture {
+                Some(picture) => image::imageops::thumbnail(&*picture?, 72, 128),
+                None => image::open(path).ok()?.to_rgb8(),
+            };
             Some(ctx.load_texture(format!("thumb_{slot}"), color_image(&image), Default::default()))
         };
         self.thumbnails.entry(slot).or_insert_with(load).clone()

@@ -4,10 +4,10 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tracing::info;
+use tracing::{info, warn};
 use x870e_lcd_core::FRAME_RAW_SIZE;
 
 use crate::clock::Clock;
@@ -17,24 +17,51 @@ use crate::playback::{FrameDecoder, FrameTime, Interrupt, Playback, Taken};
 /// Videos with more frames per second are decoded at this rate. The panel takes far fewer,
 /// and each raw frame has 3.7 MB.
 const MAX_DECODE_FPS: f64 = 30.0;
+/// ffprobe can wait for ever, such as for a pipe or a network that is gone.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 /// What ffprobe says about a video
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct VideoInfo {
+pub struct VideoInfo {
     fps: f64,
     duration: Option<Duration>,
 }
 
 impl VideoInfo {
-    fn probe(path: &Path) -> Self {
-        let output = Command::new("ffprobe")
+    /// Waits for ffprobe, so not for the thread of a window. What it cannot tell gets a default.
+    pub fn probe(path: &Path) -> Self {
+        Self::probe_within(path, PROBE_LIMIT)
+    }
+
+    fn probe_within(path: &Path, limit: Duration) -> Self {
+        let child = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0"])
             .args(["-show_entries", "stream=avg_frame_rate:format=duration", "-of", "default=nw=1"])
             .arg("-i")
             .arg(path)
             .stdin(Stdio::null())
-            .output();
-        Self::parse(&output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut text = Vec::new();
+        if let Ok(mut child) = child {
+            let start = Instant::now();
+            let ended = loop {
+                match child.try_wait() {
+                    Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+                    state => break matches!(state, Ok(Some(_))),
+                }
+            };
+            if !ended {
+                warn!("ffprobe says nothing about {}", path.display());
+                let _ = child.kill();
+                let _ = child.wait();
+            } else if let Some(mut output) = child.stdout.take() {
+                // The two lines fit into the pipe, so it did not have to wait for this.
+                let _ = output.read_to_end(&mut text);
+            }
+        }
+        Self::parse(&String::from_utf8_lossy(&text))
     }
 
     fn parse(text: &str) -> Self {
@@ -233,17 +260,16 @@ impl VideoPlayer {
         Self { clock: clock.for_thread(), video: None, playbacks: 0, playing: true, visible: true }
     }
 
-    /// Plays a file from the beginning.
-    pub fn load(&mut self, path: &Path, config: MediaConfig) -> Result<()> {
+    /// Plays a file from the beginning. `info` is what [`VideoInfo::probe`] says about it.
+    pub fn load(&mut self, path: &Path, info: VideoInfo, config: MediaConfig) -> Result<()> {
         self.video = None;
         self.playing = true;
-        let info = VideoInfo::probe(path);
         self.open(path.into(), config, info, Duration::ZERO)
     }
 
     fn open(&mut self, path: PathBuf, config: MediaConfig, info: VideoInfo, start: Duration) -> Result<()> {
         let decoder = FfmpegDecoder::open(&path, &config, info, start)?;
-        let playback = Playback::start(decoder, FRAME_RAW_SIZE, &*self.clock);
+        let playback = Playback::start_at(start, decoder, FRAME_RAW_SIZE, &*self.clock);
         self.video = Some(Loaded { path, config, info, playback });
         self.playbacks += 1;
         self.update_paused();
@@ -262,6 +288,10 @@ impl VideoPlayer {
                 Ok(())
             }
         }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.video.is_some()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -369,6 +399,22 @@ mod tests {
         assert!(lock(&child).is_none(), "ended and waited for");
     }
 
+    /// Needs ffmpeg: `cargo test -- --ignored`. ffprobe waits for a pipe that nobody writes to.
+    #[test]
+    #[ignore]
+    fn an_ffprobe_that_waits_is_ended() {
+        let pipe = std::env::temp_dir().join(format!("x870e-lcd-probe-{}.fifo", std::process::id()));
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let start = Instant::now();
+        let info = VideoInfo::probe_within(&pipe, Duration::from_millis(300));
+        std::fs::remove_file(&pipe).unwrap();
+        assert_eq!(info, VideoInfo::parse(""));
+        assert!((300..2000).contains(&start.elapsed().as_millis()));
+        // Neither running nor waiting to be reaped
+        let left = Command::new("pgrep").arg("-f").arg(&pipe).output().unwrap();
+        assert!(left.stdout.is_empty(), "{}", String::from_utf8_lossy(&left.stdout));
+    }
+
     /// Needs ffmpeg, so it is not part of the normal run: `cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -382,7 +428,7 @@ mod tests {
         assert!(made.unwrap().success());
 
         let mut player = VideoPlayer::new(&clock);
-        player.load(&file, MediaConfig::default()).unwrap();
+        player.load(&file, VideoInfo::probe(&file), MediaConfig::default()).unwrap();
         let mut frame = vec![0; FRAME_RAW_SIZE];
         while player.take(&mut frame).unwrap() != Taken::Frame {
             clock.sleep(Duration::from_millis(1));
@@ -402,6 +448,14 @@ mod tests {
         clock.sleep(Duration::from_millis(700));
         assert_eq!(player.position().unwrap().0, Duration::from_millis(1200));
         assert_eq!(player.take(&mut frame).unwrap(), Taken::Frame);
+
+        // Changes that come faster than the frames, as from a slider, keep the position.
+        for n in 1..=5u8 {
+            let config = MediaConfig { zoom: 1.0 + f32::from(n) / 10.0, ..MediaConfig::default() };
+            player.set_config(config).unwrap();
+            assert_eq!(player.position().unwrap().0, Duration::from_millis(1200));
+            clock.sleep(Duration::from_millis(16));
+        }
         std::fs::remove_file(file).unwrap();
     }
 }

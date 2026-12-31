@@ -92,11 +92,21 @@ pub struct Playback {
 
 impl Playback {
     pub fn start(decoder: impl FrameDecoder + 'static, frame_size: usize, clock: &dyn Clock) -> Self {
+        Self::start_at(Duration::ZERO, decoder, frame_size, clock)
+    }
+
+    /// `position`: that of the decoder's first frame, so that it is known before the frame is there
+    pub fn start_at(
+        position: Duration,
+        decoder: impl FrameDecoder + 'static,
+        frame_size: usize,
+        clock: &dyn Clock,
+    ) -> Self {
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot {
                 frame: vec![0; frame_size],
                 fresh: false,
-                position: Duration::ZERO,
+                position,
                 dropped: 0,
                 ended: false,
                 error: None,

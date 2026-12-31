@@ -75,6 +75,8 @@ enum Seen {
     Nothing,
     /// It never left the mode it was in
     NoRestart,
+    /// The bus showed more than one panel at the end, or could not be read
+    Unknown,
 }
 
 /// Follows one restart. The panel stays on the bus for a moment in its old mode, so what is
@@ -83,21 +85,22 @@ struct Restart<'a> {
     bus: &'a dyn Bus,
     before: Panel,
     gone: bool,
+    /// The last look did not tell the mode.
+    unclear: bool,
     start: Duration,
 }
 
 impl<'a> Restart<'a> {
     fn new(bus: &'a dyn Bus, before: Panel) -> Self {
-        Self { bus, before, gone: false, start: bus.now() }
+        Self { bus, before, gone: false, unclear: false, start: bus.now() }
     }
 
     /// Waits until this time after the start.
     fn wait(&mut self, limit: Duration) -> Result<Seen> {
         while self.bus.now() - self.start < limit {
             let panel = look(self.bus)?;
-            if panel == Panel::Missing {
-                self.gone = true;
-            }
+            self.gone |= panel == Panel::Missing;
+            self.unclear = panel == Panel::Unclear;
             if self.gone || panel != self.before {
                 match panel {
                     Panel::Normal => return Ok(Seen::Normal),
@@ -107,17 +110,23 @@ impl<'a> Restart<'a> {
             }
             self.bus.sleep(POLL);
         }
-        Ok(if self.gone { Seen::Nothing } else { Seen::NoRestart })
+        Ok(match self {
+            Self { unclear: true, .. } => Seen::Unknown,
+            Self { gone: true, .. } => Seen::Nothing,
+            _ => Seen::NoRestart,
+        })
     }
 
     /// Waits for the usual time, then as long as the firmware's own limits need.
     fn wait_long(&mut self, usual: Duration) -> Result<Seen> {
         let seen = self.wait(usual)?;
-        if seen != Seen::Nothing {
-            return Ok(seen);
-        }
+        let what = match seen {
+            Seen::Nothing => "nothing",
+            Seen::Unknown => "the bus still does not show one panel clearly",
+            _ => return Ok(seen),
+        };
         say!(
-            "      nothing after {} s. LEAVE THE POWER ON: the firmware has its own time limits.",
+            "      {what} after {} s. LEAVE THE POWER ON: the firmware has its own time limits.",
             usual.as_secs()
         );
         say!("      Watching for up to {} minutes in all...", LAST_CHANCE.as_secs() / 60);
@@ -173,12 +182,7 @@ pub fn test_recovery(bus: &dyn Bus, console: &dyn Console, guard: &Guard, image:
             return Ok(());
         }
     }
-    let seen = match restart.wait(RECOVERY)? {
-        Seen::NoRestart => Seen::NoRestart,
-        Seen::Nothing => restart.wait_long(RECOVERY)?,
-        seen => seen,
-    };
-    match seen {
+    match restart.wait_long(RECOVERY)? {
         Seen::Update => say!("RECOVERY PROVEN ON THIS PANEL: after a crash it came back in Update Mode by itself."),
         Seen::Normal => {
             say!(
@@ -196,6 +200,7 @@ pub fn test_recovery(bus: &dyn Bus, console: &dyn Console, guard: &Guard, image:
             return offer_stock(bus, console, guard, stock, "The recovery is not proven on this board");
         }
         Seen::Nothing => bail!(lost(stock)),
+        Seen::Unknown => bail!("THE RECOVERY WAS NOT TESTED. {}", unknown(stock)),
     }
 
     say!("\n=== Step 3 of 4: the same image again ===");
@@ -245,6 +250,7 @@ fn wait_for_start(bus: &dyn Bus, stock: &Image) -> Result<()> {
             repair(stock)
         ),
         Seen::Nothing => bail!(lost(stock)),
+        Seen::Unknown => bail!(unknown(stock)),
     }
 }
 
@@ -302,6 +308,16 @@ fn lost(stock: &Image) -> String {
     )
 }
 
+/// For when the mode of the panel could not be told until the end.
+fn unknown(stock: &Image) -> String {
+    format!(
+        "It is NOT KNOWN what the panel does: the bus shows more than one panel, or cannot be read.\n\
+         LEAVE THE POWER ON and look with lsusb. 0b05:1c83 is good. With 0b05:1c82 it is in Update\n\
+         Mode, where the stock firmware can be flashed:\n  {} --no-reboot",
+        command(stock)
+    )
+}
+
 /// Watches that the running panel does not restart until its trial is over.
 fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
     say!("\n=== Step 4 of 4: watching the panel for {} s ===", STEADY.as_secs());
@@ -334,7 +350,7 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
     }
 
     say!("The panel restarted by itself after {} s.", (bus.now() - start).as_secs());
-    let mut restart = Restart { bus, before: Panel::Normal, gone: true, start: bus.now() };
+    let mut restart = Restart { bus, before: Panel::Normal, gone: true, unclear: false, start: bus.now() };
     match restart.wait_long(RECOVERY)? {
         Seen::Update => bail!(
             "THE IMAGE FAILED ITS TRIAL: it ran for a while, then it crashed. The panel is in Update\n\
@@ -347,6 +363,7 @@ fn watch(bus: &dyn Bus, stock: &Image) -> Result<()> {
             command(stock)
         ),
         Seen::Nothing => bail!(lost(stock)),
+        Seen::Unknown => bail!(unknown(stock)),
     }
 }
 

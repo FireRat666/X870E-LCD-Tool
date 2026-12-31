@@ -34,6 +34,8 @@ pub struct Options {
     /// How much of it. `None`: to its end
     pub length: Option<Duration>,
     pub limits: Limits,
+    /// Replaces an output that exists. Otherwise it is kept, also when it appears during the conversion.
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Error)]
@@ -52,6 +54,8 @@ pub enum ConvertError {
     Result(#[from] FileError),
     #[error("The picture cannot be used: {0}")]
     Picture(String),
+    #[error("{0} exists and was not replaced")]
+    Exists(PathBuf),
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
     #[error("Cancelled")]
@@ -101,7 +105,7 @@ pub fn convert_video(input: &Path, output: &Path, options: &Options, progress: O
             Encoded::Done => {
                 let data = fs::read(&part.0).map_err(|e| ConvertError::Io(part.0.clone(), e))?;
                 let info = check(&data, &options.limits)?;
-                fs::rename(&part.0, output).map_err(|e| ConvertError::Io(output.into(), e))?;
+                part.publish(output, options.overwrite)?;
                 return Ok(info);
             }
             Encoded::TooLarge { estimate } => {
@@ -118,13 +122,14 @@ pub fn convert_video(input: &Path, output: &Path, options: &Options, progress: O
 }
 
 /// Turns any picture into a JPEG for the background, without ffmpeg.
-pub fn convert_picture(input: &Path, output: &Path, fit: FitMode, limits: &Limits) -> Result<FileInfo, ConvertError> {
+/// Uses only `fit`, `limits` and `overwrite` of the options.
+pub fn convert_picture(input: &Path, output: &Path, options: &Options) -> Result<FileInfo, ConvertError> {
     let picture = image::open(input).map_err(|e| ConvertError::Picture(e.to_string()))?;
-    let data = encode_to_jpeg(&process_image(&picture, fit), 92).map_err(|e| ConvertError::Picture(e.to_string()))?;
-    let info = check(&data, limits)?;
+    let data = encode_to_jpeg(&process_image(&picture, options.fit), 92).map_err(|e| ConvertError::Picture(e.to_string()))?;
+    let info = check(&data, &options.limits)?;
     let part = Part::next_to(output)?;
     fs::write(&part.0, data).map_err(|e| ConvertError::Io(part.0.clone(), e))?;
-    fs::rename(&part.0, output).map_err(|e| ConvertError::Io(output.into(), e))?;
+    part.publish(output, options.overwrite)?;
     Ok(info)
 }
 
@@ -145,6 +150,30 @@ impl Part {
                 Err(e) => return Err(ConvertError::Io(path, e)),
             }
         }
+    }
+
+    /// Gives the finished file its name. An output that exists is only replaced with `overwrite`.
+    fn publish(&self, output: &Path, overwrite: bool) -> Result<(), ConvertError> {
+        let failed = |e: std::io::Error| match e.kind() {
+            ErrorKind::AlreadyExists => ConvertError::Exists(output.into()),
+            _ => ConvertError::Io(output.into(), e),
+        };
+        if overwrite {
+            return fs::rename(&self.0, output).map_err(failed);
+        }
+        // Unlike a rename, a link never replaces a file.
+        match fs::hard_link(&self.0, output) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => self.publish_without_link(output).map_err(failed),
+            linked => linked.map_err(failed),
+        }
+    }
+
+    /// For file systems without hard links, such as FAT: takes the name with an empty file first.
+    fn publish_without_link(&self, output: &Path) -> std::io::Result<()> {
+        fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+        fs::rename(&self.0, output).inspect_err(|_| {
+            let _ = fs::remove_file(output);
+        })
     }
 }
 
@@ -370,9 +399,9 @@ mod tests {
         fs::write(&output, "old").unwrap();
         fs::hard_link(&output, dir.join("old")).unwrap();
         let none = Limits { max_frame: 100, ..Limits::default() };
-        assert!(convert_picture(&input, &output, FitMode::Cover, &none).is_err());
+        assert!(convert_picture(&input, &output, &Options { limits: none, ..Options::default() }).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"old");
-        convert_picture(&input, &output, FitMode::Cover, &Limits::default()).unwrap();
+        convert_picture(&input, &output, &Options { overwrite: true, ..Options::default() }).unwrap();
         assert!(check(&fs::read(&output).unwrap(), &Limits::default()).is_ok());
         assert_eq!(fs::read(dir.join("old")).unwrap(), b"old");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "nothing unfinished is left");
@@ -403,6 +432,30 @@ mod tests {
         assert!(!Plan::new(&fixed, 60.0).reduce(1.1));
     }
 
+    #[test]
+    fn only_overwrite_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("x870e-lcd-publish-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("out.jpg");
+        let part = |text: &str| {
+            let part = Part::next_to(&output).unwrap();
+            fs::write(&part.0, text).unwrap();
+            part
+        };
+        part("first").publish(&output, false).unwrap();
+        assert!(matches!(part("second").publish(&output, false), Err(ConvertError::Exists(_))));
+        let error = part("second").publish_without_link(&output).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&output).unwrap(), b"first");
+        part("third").publish(&output, true).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"third");
+        fs::remove_file(&output).unwrap();
+        part("fourth").publish_without_link(&output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"fourth");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no unfinished files");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Makes a video with sound and converts it, if ffmpeg is there.
     #[test]
     fn a_video_is_made_to_fit() {
@@ -422,9 +475,15 @@ mod tests {
             }
             made => assert!(made.unwrap().success(), "ffmpeg could not make the video"),
         }
-        let whole = convert_video(&input, &output, &Options::default(), &mut |_| true).unwrap();
+        // The output appears during the conversion.
+        let mut other_program = |_| fs::write(&output, "other").is_ok();
+        let error = convert_video(&input, &output, &Options::default(), &mut other_program).unwrap_err();
+        assert!(matches!(error, ConvertError::Exists(_)), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"other");
+        let replace = Options { overwrite: true, ..Options::default() };
+        let whole = convert_video(&input, &output, &replace, &mut |_| true).unwrap();
         let limits = Limits { max_file: whole.size * 2 / 3, ..Limits::default() };
-        let options = Options { limits, ..Options::default() };
+        let options = Options { limits, ..replace };
         let mut last = None;
         let info = convert_video(&input, &output, &options, &mut |a| { last = Some(a); true }).unwrap();
         assert!(info.size <= limits.max_file && info.duration().abs_diff(Duration::from_secs(2)).as_millis() < 100);

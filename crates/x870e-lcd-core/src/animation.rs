@@ -36,7 +36,8 @@ const POLL: Duration = Duration::from_millis(200);
 /// about the file before, even if that was in the same slot. A new number in `loads` shows the
 /// change. Without one, as from the first builds, the state counts after so many looks.
 const SETTLED: u32 = 3;
-/// Looks without any progress before the tool gives up
+/// Looks without any progress before the tool gives up, and looks that may find the storage busy: each
+/// new try of the panel counts in `loads`, but is no progress.
 const PATIENCE: u32 = 40;
 
 /// The two kinds of files, each with slots of its own
@@ -631,6 +632,7 @@ impl<'a> Animations<'a> {
         let before = changed.map_or(loads, |(_, loads)| loads);
         let mut last = None;
         let mut same = 0;
+        let mut busy = 0;
         let mut looks = 0;
         loop {
             let state = self.state()?;
@@ -657,7 +659,8 @@ impl<'a> Animations<'a> {
             let now = (state.slot, state.load, state.loaded, state.loads);
             same = if last == Some(now) { same + 1 } else { 0 };
             last = Some(now);
-            if same >= PATIENCE {
+            busy += u32::from(state.load == LoadState::Failed && state.reason == Reason::STORAGE_BUSY);
+            if same >= PATIENCE || busy >= PATIENCE {
                 return Err(AnimationError::NotLoaded(slot));
             }
             let (done, total) = if current { (state.loaded, state.size) } else { (0, 0) };

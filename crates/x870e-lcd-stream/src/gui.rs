@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use crate::playback::Taken;
 use crate::renderer::{self, DashboardData, DashboardSection, ThemeColor, TimezoneConfig};
 use crate::streamer::{self, FrameSource, Sending, StreamerHandle, StreamerStats, DEFAULT_PACING_MS, PACING_WARNING, SAFE_PACING_MS};
 use crate::transport::{DemoTransport, Method, Mode};
-use crate::video::VideoPlayer;
+use crate::video::{VideoInfo, VideoPlayer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMode {
@@ -141,6 +142,8 @@ pub struct StreamGuiApp {
     // Media streaming state
     media_path: Option<PathBuf>,
     media_kind: MediaKind,
+    /// The video that ffprobe looks at before it is played
+    opening: Option<(PathBuf, Receiver<VideoInfo>)>,
     image_data: Option<Arc<image::DynamicImage>>,
     video_player: Arc<Mutex<VideoPlayer>>,
     media_config: MediaConfig,
@@ -234,6 +237,7 @@ impl StreamGuiApp {
             selected_pattern: "vertical-split".to_string(),
             media_path: None,
             media_kind: MediaKind::None,
+            opening: None,
             image_data: None,
             video_player: video_player.clone(),
             media_config: MediaConfig::default(),
@@ -332,21 +336,20 @@ impl StreamGuiApp {
         let is_video = matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "gif");
 
         if is_video {
-            if let Ok(mut player) = self.video_player.lock() {
-                if let Err(e) = player.load(&path, self.media_config.clone()) {
-                    self.status_message = format!("Video Load Error: {}", e);
-                    return;
-                }
-            }
-            self.media_kind = MediaKind::Video;
-            self.image_data = None;
-            self.source_thumb_tex = None;
-            self.media_path = Some(path);
-            self.status_message = "Video loaded successfully".to_string();
+            // ffprobe can take long. An earlier video that is still being opened is given up.
+            let (tx, info) = mpsc::channel();
+            let (file, ctx) = (path.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(VideoInfo::probe(&file));
+                ctx.request_repaint();
+            });
+            self.opening = Some((path, info));
+            self.status_message = "Opening the video...".to_string();
         } else {
             match image::open(&path) {
                 Ok(img) => {
                     // Stop any playing video
+                    self.opening = None;
                     if let Ok(mut player) = self.video_player.lock() {
                         player.close();
                     }
@@ -356,6 +359,45 @@ impl StreamGuiApp {
                     self.status_message = format!("Image Load Error: {}", e);
                 }
             }
+        }
+    }
+
+    /// Plays the video that was being opened, as soon as ffprobe has looked at it.
+    fn finish_opening(&mut self) {
+        let Some((path, info)) = &self.opening else { return };
+        let info = match info.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            info => info.map(|info| (path.clone(), info)),
+        };
+        self.opening = None;
+        let Ok((path, info)) = info else {
+            self.status_message = "Video Load Error: the file could not be examined".to_string();
+            return;
+        };
+        if let Ok(mut player) = self.video_player.lock() {
+            if let Err(e) = player.load(&path, info, self.media_config.clone()) {
+                self.status_message = format!("Video Load Error: {e:#}");
+                return;
+            }
+        }
+        self.media_kind = MediaKind::Video;
+        self.image_data = None;
+        self.source_thumb_tex = None;
+        self.media_path = Some(path);
+        self.status_message = "Video loaded successfully".to_string();
+    }
+
+    /// Plays the video from its start. One that is not there after an error is opened again.
+    fn restart_video(&mut self, ctx: &egui::Context) {
+        let loaded = self.video_player.lock().is_ok_and(|mut player| {
+            if player.is_loaded() {
+                player.seek(Duration::ZERO);
+                player.set_playing(true);
+            }
+            player.is_loaded()
+        });
+        if let (false, None, Some(path)) = (loaded, &self.opening, self.media_path.clone()) {
+            self.load_media_file(path, ctx);
         }
     }
 
@@ -544,6 +586,7 @@ impl eframe::App for StreamGuiApp {
         ctx.request_repaint_after(repaint);
 
         self.take_screenshots(ctx);
+        self.finish_opening();
         self.update_telemetry();
         self.stats.pacing_ms.store(self.pacing_ms, Ordering::Relaxed);
         self.stats.max_fps.store(self.fps_limit(), Ordering::Relaxed);
@@ -897,10 +940,7 @@ impl eframe::App for StreamGuiApp {
                                     }
 
                                     if ui.button("⏮ Restart Video").clicked() {
-                                        if let Ok(mut player) = self.video_player.lock() {
-                                            player.seek(Duration::ZERO);
-                                            player.set_playing(true);
-                                        }
+                                        self.restart_video(ctx);
                                     }
 
                                     if ui.checkbox(&mut self.media_config.loop_media, "Loop Video").changed() {
@@ -1085,6 +1125,15 @@ mod tests {
         assert_eq!((slider(&ctx, vec![], at, duration, &mut seek_to).1, seek_to), (None, None));
     }
 
+    fn wait_until_open(app: &mut StreamGuiApp) {
+        let start = Instant::now();
+        while app.opening.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+            app.finish_opening();
+        }
+    }
+
     /// Plays the files of `X870E_VIDEOS` (separated by `:`) or a made-up one while the window is
     /// drawn, as the program does. Needs ffmpeg: `cargo test -- --ignored`.
     #[test]
@@ -1107,6 +1156,7 @@ mod tests {
             let mut app = StreamGuiApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None, true, None);
             app.mode = StreamMode::Media;
             app.load_media_file(file.clone(), &ctx);
+            wait_until_open(&mut app);
             let position = |app: &StreamGuiApp| app.video_player.lock().unwrap().position().unwrap().0;
             let mut frame = vec![0; FRAME_RAW_SIZE];
             let mut frames = 0;
@@ -1148,12 +1198,22 @@ mod tests {
         let mut app = StreamGuiApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None, true, None);
         let loaded = |app: &StreamGuiApp| app.video_player.lock().unwrap().position().is_some();
         app.load_media_file(video.clone(), &ctx);
+        wait_until_open(&mut app);
         assert!(loaded(&app), "{}", app.status_message);
         app.load_media_file(picture.clone(), &ctx);
         assert!(app.status_message.contains("Image Load Error"));
-        assert!(loaded(&app) && app.media_kind == MediaKind::Video && app.media_path == Some(video));
+        assert!(loaded(&app) && app.media_kind == MediaKind::Video && app.media_path.as_ref() == Some(&video));
+        // As after a change of the settings that failed
+        app.video_player.lock().unwrap().close();
+        app.restart_video(&ctx);
+        wait_until_open(&mut app);
+        assert!(loaded(&app), "{}", app.status_message);
+        // A picture that is chosen meanwhile stays.
+        app.load_media_file(video, &ctx);
         image::RgbImage::new(8, 8).save(&picture).unwrap();
         app.load_media_file(picture, &ctx);
+        std::thread::sleep(Duration::from_millis(500));
+        app.finish_opening();
         assert!(!loaded(&app) && app.media_kind == MediaKind::Image);
         std::fs::remove_dir_all(&dir).unwrap();
     }

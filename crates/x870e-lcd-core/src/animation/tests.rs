@@ -311,6 +311,14 @@ fn a_busy_storage_is_not_the_last_word() {
     *model.file(Slot::avi(1)) = Some(avi());
     let state = Animations::connect(&mut model).unwrap().show(1, &mut go).unwrap();
     assert_eq!((state.load, state.loads), (LoadState::Ready, 3));
+
+    // But it does not wait for ever, although the panel tries again and again.
+    let mut model = PanelModel::new(|m| m.busy_loads = 1000);
+    *model.file(Slot::avi(1)) = Some(avi());
+    let mut looks = 0;
+    let mut step = |_| { looks += 1; looks < 500 };
+    let error = Animations::connect(&mut model).unwrap().show(1, &mut step).unwrap_err();
+    assert!(matches!(error, AnimationError::NotLoaded(_)), "{error}");
 }
 
 #[test]

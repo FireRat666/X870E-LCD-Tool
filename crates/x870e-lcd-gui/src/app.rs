@@ -21,7 +21,7 @@ use x870e_lcd_preview::{backlight_factor, Own, Screen};
 use crate::animations::OwnState;
 use crate::crop::CropWindow;
 use crate::style;
-use crate::worker::{self, Command, Event, Events, Place, PreviewRequest, PreviewResult, Shown, WindowEvent};
+use crate::worker::{self, AnimationJob, Command, Event, Events, Place, PreviewRequest, PreviewResult, Shown, WindowEvent};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Tab {
@@ -191,10 +191,12 @@ pub struct App {
     pub view: View,
     pub on_panel: Option<View>,
     before_off: Option<View>,
+    /// The slot of the user's animation that the panel showed last over the full screen
+    own_slot: Option<Slot>,
 
     pub catalog: SlotCatalog,
     pub thumbnails: HashMap<u8, Option<egui::TextureHandle>>,
-    pictures: HashMap<u8, Option<Arc<RgbImage>>>,
+    pub pictures: HashMap<u8, Option<Arc<RgbImage>>>,
     pictures_changed: u64,
     pub advanced: bool,
     pub delete_confirm: Option<u8>,
@@ -292,6 +294,7 @@ impl App {
             view: View::Monitor(HwLayout::Triple, 2),
             on_panel: None,
             before_off: None,
+            own_slot: None,
             catalog: if demo { SlotCatalog::default() } else { SlotCatalog::load() },
             thumbnails: HashMap::new(),
             pictures: HashMap::new(),
@@ -438,7 +441,16 @@ impl App {
     }
 
     pub fn turn_on(&mut self) {
-        self.show(self.before_off.unwrap_or_else(|| self.monitor_view()));
+        // Only once: if it cannot be shown any more, the next try shows the monitor.
+        match (self.before_off.take(), self.own_slot) {
+            (Some(view @ View::Own(file)), Some(slot)) => {
+                self.look_at(view);
+                let job = AnimationJob::Show { slot, place: Place::FullScreen, save: false, file };
+                self.animation_job("Showing it...", job);
+            }
+            (Some(View::Own(_)) | None, _) => self.show(self.monitor_view()),
+            (Some(view), _) => self.show(view),
+        }
     }
 
     pub fn set_live(&mut self, live: bool) {
@@ -548,11 +560,18 @@ impl App {
         self.pictures_changed += 1;
     }
 
+    /// The slot has another file now, or none. The real list is read again instead.
+    fn forget_demo_entry(&mut self, slot: u8) {
+        if self.demo {
+            self.catalog.slots.remove(&slot);
+        }
+    }
+
     /// The image of a slot, as far as this computer knows it.
     fn slot_picture(&mut self, slot: u8) -> Option<Arc<RgbImage>> {
-        let catalog = &self.catalog;
+        let (catalog, demo) = (&self.catalog, self.demo);
         let load = || {
-            if !catalog.is_occupied(slot) {
+            if demo || !catalog.is_occupied(slot) {
                 return None;
             }
             // Images uploaded with older versions have a small thumbnail only.
@@ -600,11 +619,16 @@ impl App {
                     self.say(format!("The preload image is in {}, and its checksum is right.", path.display()));
                     self.preload_path = Some(path);
                 }
-                Event::Uploaded { slot, picture } => {
+                Event::Uploaded { entry, picture } => {
+                    let slot = entry.slot;
                     self.busy = false;
                     self.progress = None;
                     self.own.slot_changed(Slot::jpeg(slot));
                     self.reload_catalog(slot);
+                    if self.demo {
+                        // Only in memory: the files belong to the real panel.
+                        self.catalog.slots.insert(slot, entry);
+                    }
                     self.pictures.insert(slot, Some(picture));
                     self.own.ask_again();
                     self.set_live(false);
@@ -616,6 +640,7 @@ impl App {
                     self.busy = false;
                     self.progress = None;
                     self.own.slot_changed(Slot::jpeg(slot));
+                    self.forget_demo_entry(slot);
                     self.reload_catalog(slot);
                     self.own.ask_again();
                     self.set_live(false);
@@ -626,6 +651,7 @@ impl App {
                 Event::SlotChanged(slot) => {
                     self.own.slot_changed(slot);
                     if slot.kind == FileKind::Jpeg {
+                        self.forget_demo_entry(slot.number);
                         self.reload_catalog(slot.number);
                     }
                     if !self.demo {
@@ -643,9 +669,9 @@ impl App {
                     if !self.demo {
                         self.own.reload_names();
                         self.catalog = SlotCatalog::load();
-                    }
-                    if let Some(Shown { slot: Slot { kind: FileKind::Jpeg, number }, .. }) = shown {
-                        self.reload_catalog(number);
+                        if let Some(Shown { slot: Slot { kind: FileKind::Jpeg, number }, .. }) = shown {
+                            self.reload_catalog(number);
+                        }
                     }
                     if let Some(Shown { slot, .. }) = shown.filter(|s| s.file == self.own.number) {
                         self.own.file_slot = Some(slot);
@@ -660,7 +686,10 @@ impl App {
                         Some(Shown { place: Place::FullScreen, .. }) | None => {}
                     }
                     self.on_panel = match shown {
-                        Some(Shown { place: Place::FullScreen, file, .. }) => Some(View::Own(file)),
+                        Some(Shown { place: Place::FullScreen, file, slot }) => {
+                            self.own_slot = Some(slot);
+                            Some(View::Own(file))
+                        }
                         Some(Shown { place: Place::Behind(layout, theme), .. }) => Some(View::Monitor(layout, theme)),
                         None => self.on_panel,
                     };
@@ -699,8 +728,7 @@ impl App {
             WindowEvent::OwnPicked(path) => self.open_own(path),
             WindowEvent::OwnLoaded { path, file } => self.own_loaded(path, file),
             WindowEvent::SlotLoaded(slot, file) => {
-                self.use_own(file);
-                self.own.file_slot = Some(slot);
+                self.slot_loaded(slot, file);
             }
             WindowEvent::Converting(text) => self.own.conversion = text,
             WindowEvent::Converted(result) => {
@@ -1150,7 +1178,14 @@ mod tests {
     /// The window in demo mode, without a screen
     fn app() -> (App, egui::Context) {
         let ctx = egui::Context::default();
-        let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some(LcdModel::Extreme), None);
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Some(LcdModel::Extreme), None);
+        // Later it would forget what a test has set.
+        let start = Instant::now();
+        while !matches!(app.connection, Connection::Connected(_)) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+            app.handle_events(&ctx);
+        }
         (app, ctx)
     }
 
@@ -1172,6 +1207,19 @@ mod tests {
         app.events.send(Event::Window(WindowEvent::Converted(Err(None))));
         app.handle_events(&ctx);
         assert_eq!((app.busy, app.progress.as_deref(), app.own.converting), (true, Some("Uploading..."), false));
+    }
+
+    #[test]
+    fn the_demo_lists_its_images_in_memory() {
+        let (mut app, ctx) = app();
+        let entry = x870e_lcd_core::SlotEntry::new(3, "cat.png", 5000);
+        app.events.send(Event::Uploaded { entry: entry.clone(), picture: Arc::new(RgbImage::new(720, 1280)) });
+        app.handle_events(&ctx);
+        assert_eq!(app.catalog.slots.values().collect::<Vec<_>>(), [&entry]);
+        assert!(app.thumbnail(&ctx, 3).is_some(), "made from the picture, not from a file");
+        app.events.send(Event::Erased { slot: 3 });
+        app.handle_events(&ctx);
+        assert!(app.catalog.slots.is_empty() && app.thumbnail(&ctx, 3).is_none());
     }
 
     #[test]
@@ -1218,6 +1266,37 @@ mod tests {
         assert_eq!(app.on_panel, Some(View::Wallpaper(3)));
         app.on_panel = None;
         app.show(View::Off);
+        app.turn_on();
+        assert_eq!(app.on_panel, Some(app.monitor_view()));
+    }
+
+    #[test]
+    fn turn_on_shows_the_users_animation_again() {
+        let (mut app, ctx) = app();
+        let finish = |app: &mut App| {
+            let start = Instant::now();
+            while app.busy {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                app.handle_events(&ctx);
+            }
+        };
+        app.use_own(crate::animations::OwnFile::made_up().unwrap());
+        app.upload_own();
+        finish(&mut app);
+        let own = Some(View::Own(app.own.number));
+        assert_eq!(app.on_panel, own);
+        app.show(View::Off);
+        app.turn_on();
+        finish(&mut app);
+        assert_eq!((app.on_panel, Some(app.view)), (own, own));
+
+        // Its file is gone: an error, and then the monitor
+        app.show(View::Off);
+        app.own_slot = Some(Slot::avi(9));
+        app.turn_on();
+        finish(&mut app);
+        assert_eq!(app.on_panel, None);
         app.turn_on();
         assert_eq!(app.on_panel, Some(app.monitor_view()));
     }

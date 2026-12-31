@@ -136,6 +136,22 @@ fn a_slow_link_gets_less_quality_before_fewer_frames() {
 }
 
 #[test]
+fn a_link_for_less_than_four_frames_a_second_gets_less_quality() {
+    // 212 KB need 425 ms.
+    let panel = Panel::new(|m| m.link_speed = 500);
+    let run = play(&panel, 30, 30, 250_000);
+    run.result.unwrap();
+    assert_eq!(run.transport.rate.quality, Rate::WORST);
+    assert!(rate(&panel.model.lock().unwrap(), 20, 30) > 4.0);
+
+    // The same link has time enough for one frame per second.
+    let panel = Panel::new(|m| m.link_speed = 500);
+    let run = play_limited(&panel, 30, 30, 250_000, 1);
+    run.result.unwrap();
+    assert_eq!(run.transport.rate.quality, Rate::START);
+}
+
+#[test]
 fn a_slow_decoder_gets_fewer_frames_without_delay() {
     let panel = Panel::new(|m| m.decode = ms(50));
     let run = play(&panel, 30, 60, 250_000);

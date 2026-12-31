@@ -47,6 +47,8 @@ struct Sim {
     cannot_open: bool,
     /// The bus cannot be read in this time (ms after the last start)
     unreadable: Option<(u64, u64)>,
+    /// The same for the first image
+    unreadable_first: Option<(u64, u64)>,
     target: Target,
     /// When what is on the bus is another panel at another port
     other: fn(&Sim) -> bool,
@@ -91,6 +93,7 @@ impl SimBus {
             glacial: false,
             cannot_open: false,
             unreadable: None,
+            unreadable_first: None,
             target: Target::default(),
             other: |_| false,
         })))
@@ -121,9 +124,12 @@ impl Bus for SimBus {
         let mut sim = self.0.borrow_mut();
         sim.advance(Duration::from_millis(1));
         let running = (sim.now - sim.last_start).as_millis() as u64;
-        // Only while the image runs that was flashed again
-        let second = sim.flashed.len() == 2;
-        ensure!(!second || !sim.unreadable.is_some_and(|(a, b)| (a..b).contains(&running)), "cannot read");
+        let unreadable = match sim.flashed.len() {
+            1 => sim.unreadable_first,
+            2 => sim.unreadable,
+            _ => None,
+        };
+        ensure!(!unreadable.is_some_and(|(a, b)| (a..b).contains(&running)), "cannot read");
         let port = if (sim.other)(&sim) { "8-2" } else { "8-9" };
         let found = |product, port: &str| Found { product, port: port.into() };
         let mut panels = match sim.mode {
@@ -404,6 +410,24 @@ fn time_in_which_the_bus_cannot_be_read_does_not_count() {
 
     let bus = good().with(|s| s.unreadable = Some((60_000, u64::MAX)));
     assert!(error(&bus).contains("COULD NOT BE VERIFIED"));
+}
+
+#[test]
+fn bus_that_cannot_be_read_is_no_missing_restart() {
+    // From the flash on, and from the request to crash on: for the usual time, then for ever
+    for (from, to_first, crashes) in [(0, 35_000, 0), (5000, 60_000, 1)] {
+        let bus = SimBus::new(&[GOOD_START, GOOD_START], CRASH_TO_UPDATE)
+            .with(|s| s.unreadable_first = Some((from, to_first)));
+        go(&bus, &[]).unwrap();
+        assert_eq!((bus.flashed().len(), bus.crash_requests()), (2, 1), "it goes on when the bus can be read");
+
+        let bus = SimBus::new(&[GOOD_START], CRASH_TO_UPDATE).with(|s| s.unreadable_first = Some((from, u64::MAX)));
+        // Without an answer: there must be no question about stock
+        let error = error(&bus);
+        assert!(error.contains("NOT KNOWN") && !error.contains("not proven"), "{error}");
+        assert!((240..260).contains(&bus.seconds()));
+        assert_eq!((bus.flashed(), bus.crash_requests()), (vec!["custom"], crashes));
+    }
 }
 
 #[test]

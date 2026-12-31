@@ -54,6 +54,8 @@ pub struct PanelModel {
     pub open_result: Option<u8>,
     /// This command gets no answer.
     pub silent: Option<u8>,
+    /// It erases a file, but the answer gets lost.
+    pub mute_erase: bool,
     /// How many questions about the state come before it changes its screen
     pub late: u32,
     /// The USB connection ends after so many blocks.
@@ -99,6 +101,7 @@ impl PanelModel {
             busy_loads: 0,
             open_result: Some(0),
             silent: None,
+            mute_erase: false,
             late: 1,
             unplug_after: None,
             choice: [0; 7],
@@ -294,7 +297,7 @@ impl PanelModel {
             }
             _ => 7,
         };
-        if operation == 1 && self.open_result.is_none() {
+        if operation == 1 && self.open_result.is_none() || operation == 3 && self.mute_erase {
             return;
         }
         self.report(&[0xee, 0x13, result, operation]);

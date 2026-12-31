@@ -178,8 +178,8 @@ pub fn run(command: AnimationCommands) -> Result<()> {
     match command {
         AnimationCommands::Prepare { input, output, fit, fps, quality, start, length, force, limit } => {
             let options =
-                Options { fit: fit.into(), fps, quality, start, length, limits: limit.get()? };
-            let info = prepare(&input, &output, &options, force)?;
+                Options { fit: fit.into(), fps, quality, start, length, limits: limit.get()?, overwrite: force };
+            let info = prepare(&input, &output, &options)?;
             println!("✓ {}: {info}", output.display());
         }
         AnimationCommands::Check { file, limit } => {
@@ -195,14 +195,14 @@ pub fn run(command: AnimationCommands) -> Result<()> {
     Ok(())
 }
 
-fn prepare(input: &Path, output: &Path, options: &Options, force: bool) -> Result<FileInfo> {
+fn prepare(input: &Path, output: &Path, options: &Options) -> Result<FileInfo> {
     ensure!(input.is_file(), "File not found: {}", input.display());
-    ensure!(force || !output.exists(), "{} exists (--force replaces it)", output.display());
+    ensure!(options.overwrite || !output.exists(), "{} exists (--force replaces it)", output.display());
     let same = |a: &Path, b: &Path| a.canonicalize().ok().is_some_and(|a| b.canonicalize().ok() == Some(a));
     ensure!(!same(input, output), "The input cannot be the output");
     let extension = output.extension().unwrap_or_default().to_ascii_lowercase();
     match extension.to_str() {
-        Some("jpg" | "jpeg") => Ok(convert_picture(input, output, options.fit, &options.limits)?),
+        Some("jpg" | "jpeg") => Ok(convert_picture(input, output, options)?),
         Some("avi") => {
             let mut line = Line::default();
             // So that the unfinished file is deleted
@@ -468,9 +468,10 @@ mod tests {
     fn existing_files_are_kept() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let options = Options::default();
-        assert!(prepare(&here, &here, &options, false).unwrap_err().to_string().contains("--force"));
-        assert!(prepare(&here, &here, &options, true).unwrap_err().to_string().contains("input"));
-        let error = prepare(&here, Path::new("x.mp4"), &options, false).unwrap_err().to_string();
+        let replace = Options { overwrite: true, ..Options::default() };
+        assert!(prepare(&here, &here, &options).unwrap_err().to_string().contains("--force"));
+        assert!(prepare(&here, &here, &replace).unwrap_err().to_string().contains("input"));
+        let error = prepare(&here, Path::new("x.mp4"), &options).unwrap_err().to_string();
         assert!(error.contains(".avi"), "{error}");
     }
 
