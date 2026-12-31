@@ -8,57 +8,51 @@
 //!                                            device re-enumerates as 0x1c82
 //!                                            "Motherboard LCD Panel Update Mode")
 //!   1. `ec 8c` info probe                 -> ACK `ec 0c 00` + SPI NOR info
-//!   2. `ec 20 02 01 01 <addr> <size>`     -> ACK `ec 20 00` (erase/prepare)
+//!   2. `ec 20 02 01 01 <target> <size>`   -> ACK `ec 20 00` (erase/prepare)
 //!   3. `ec 7f 01 <size>`                  -> ACK `ec 7f 00 <chunk_le32>`
 //!   4. N x 4096 B bulk EP 0x02 writes     -> per-packet ACK `ee 01`
 //!   5. `ec 2f "DevRst"`                   -> ACK `ec 2f 00` (verify + reboot)
 //!
 //! The bootloader verifies the image (including the trailing Sum32) before
-//! accepting DevRst; this tool recomputes the trailing Sum32 automatically
-//! unless `--no-fix-checksum` is given.
+//! accepting DevRst. This tool never changes an image: it refuses one whose Sum32
+//! does not fit.
+//!
+//! DevRst is sent only when every block was acknowledged. After an error the panel stays in
+//! the bootloader, where it can be flashed again.
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
-use hidapi::{HidApi, HidDevice};
-use rusb::{DeviceHandle, GlobalContext};
-use tracing::debug;
-use x870e_lcd_patcher::{calculate_sum32, is_streaming_patched, EXPECTED_FW_SIZE, STOCK_FW_SUM32};
 
-/// App firmware VID:PID ("Motherboard LCD Panel")
-const ASUS_VENDOR_ID: u16 = 0x0b05;
-const LCD_PRODUCT_ID: u16 = 0x1c83;
-/// Bootloader VID:PID ("Motherboard LCD Panel Update Mode") after `ec 10` magic
-const BOOT_VENDOR_ID: u16 = 0x0b05;
-const BOOT_PRODUCT_ID: u16 = 0x1c82;
+mod confirm;
+mod device;
+mod flash;
+mod guard;
+mod guided;
+mod image;
 
-const PACKET_LEN: usize = 65;
-const REPORT_ID: u8 = 0xec;
-const BULK_EP_OUT: u8 = 0x02;
-/// Destination address of the firmware region in SPI NOR (bootloader occupies 0..1 MB).
-const DEFAULT_FLASH_ADDR: u32 = 0x0010_0000;
-const BULK_CHUNK_SIZE: usize = 4096;
-const BULK_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+use confirm::{Console, Extreme, Terminal};
+use device::{Bus, UsbBus};
+use flash::{Panel, BULK_CHUNK_SIZE};
+use guard::{say, Guard, Signal};
+use image::{Image, Kind, Policy};
 
-/// Validates that the flash address is at or above `DEFAULT_FLASH_ADDR`.
-fn validate_flash_addr(s: &str) -> Result<u32, String> {
-    let addr = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|e| format!("Invalid hex address: {e}"))?
-    } else {
-        s.parse::<u32>().map_err(|e| format!("Invalid address: {e}"))?
-    };
-    if addr < DEFAULT_FLASH_ADDR {
-        return Err(format!(
-            "Address 0x{addr:08x} is below minimum allowed address 0x{DEFAULT_FLASH_ADDR:08x} (bootloader region is protected)"
-        ));
-    }
-    Ok(addr)
-}
+/// Shown for every custom image.
+const CUSTOM_WARNING: &str = "\
+WARNING: this is custom firmware. The checks found no reason why it cannot start, but they
+cannot prove that it starts. If it does not start and does not reach Update Mode by itself,
+USB cannot repair the panel, and the motherboard may have to go back to ASUS.";
 
-#[derive(Parser)]
+/// Known before anything is sent: the panel would go into Update Mode, which only root can open.
+const NEEDS_ROOT: &str = "Replacing the firmware needs root: run the same command with sudo. Nothing was sent";
+
+const WRITTEN: &str = "Stopped. The image is completely written, the panel starts it now.";
+
+#[derive(Parser, Debug)]
 #[command(name = "x870e-lcd-flash")]
 #[command(about = "Linux firmware flasher for the ASUS ROG Crosshair X870E LCD panel")]
 #[command(version)]
@@ -66,395 +60,349 @@ struct Cli {
     /// Firmware image to flash (stock or patched, e.g. ALDR4-S7R7-0109.bin)
     firmware: PathBuf,
 
-    /// Validate the image (size, alignment, Sum32) without touching the device
+    /// Only check the image, without touching the device
     #[arg(long)]
     dry_run: bool,
 
-    /// Do not rewrite an invalid trailing Sum32 (exact-stock images)
-    #[arg(long)]
-    no_fix_checksum: bool,
-
-    /// Skip the bootloader-entry magic (device already in update mode, PID 0x1c82)
+    /// The panel is already in Update Mode (0b05:1c82): do not ask it to change
     #[arg(long)]
     no_reboot: bool,
 
-    /// Allow flashing unrecognized or custom firmware images (bypasses stock/streaming-patch validation)
+    /// For a panel that restarts again and again: wait up to 5 minutes for it and ask it for
+    /// Update Mode as soon as it appears, then flash
+    #[arg(long, conflicts_with = "no_reboot")]
+    catch: bool,
+
+    /// The motherboard, instead of being asked for it. Only `x870e-extreme` is supported
+    #[arg(long, value_parser = confirm::parse_board)]
+    board: Option<Extreme>,
+
+    /// Allow custom firmware. The image must pass checks that find many images which cannot
+    /// start, but no check can prove that an image starts
     #[arg(long)]
     allow_custom: bool,
 
-    /// SPI NOR destination address
-    #[arg(long, default_value_t = DEFAULT_FLASH_ADDR, value_parser = validate_flash_addr)]
-    addr: u32,
+    /// Allow custom firmware without the recovery marker. If it does not start, the panel may
+    /// be lost until ASUS repairs the board
+    #[arg(long, requires = "allow_custom")]
+    no_recovery_i_accept_the_risk: bool,
+
+    /// The official stock firmware 0109, the way back. Needed for every custom image
+    #[arg(long, value_name = "FILE")]
+    stock: Option<PathBuf>,
+
+    /// Also test that custom firmware which crashes ends in Update Mode: flash it, crash it on
+    /// purpose, and flash it again. Once for each panel is enough
+    #[arg(long, requires = "allow_custom")]
+    recovery_test: bool,
 }
 
-struct Flasher {
-    hid: HidDevice,
-    usb: DeviceHandle<GlobalContext>,
+/// The images, all checked before anything is sent.
+struct Job {
+    image: Image,
+    stock: Option<Image>,
+    /// Flash, crash on purpose, flash again
+    recovery_test: bool,
 }
 
-/// Opens the HID control channel (interface 1) and the bulk channel (interface 0),
-/// mirroring `x870e-lcd-core`'s device-open conventions. Matches either PID.
-fn open_device() -> Result<(HidDevice, DeviceHandle<GlobalContext>)> {
-    let hid_api = HidApi::new()?;
-
-    let mut target = None;
-    for dev in hid_api.device_list() {
-        if dev.vendor_id() == ASUS_VENDOR_ID
-            && (dev.product_id() == LCD_PRODUCT_ID || dev.product_id() == BOOT_PRODUCT_ID)
-        {
-            if dev.interface_number() == 1 || dev.interface_number() == -1 {
-                target = Some(dev);
-                break;
-            }
-        }
-    }
-    let hid = match target {
-        Some(info) => info.open_device(&hid_api)?,
-        None => hid_api.open(ASUS_VENDOR_ID, LCD_PRODUCT_ID)?,
-    };
-
-    let mut usb_handle = None;
-    for dev in rusb::devices()?.iter() {
-        if let Ok(desc) = dev.device_descriptor() {
-            if desc.vendor_id() == ASUS_VENDOR_ID
-                && (desc.product_id() == LCD_PRODUCT_ID || desc.product_id() == BOOT_PRODUCT_ID)
-            {
-                let handle = dev.open()?;
-                let _ = handle.set_auto_detach_kernel_driver(true);
-                handle.claim_interface(0)?;
-                usb_handle = Some(handle);
-                break;
-            }
-        }
-    }
-    let usb = usb_handle.ok_or_else(|| {
-        anyhow::anyhow!(
-            "device not found (VID 0x{ASUS_VENDOR_ID:04x}, PID 0x{LCD_PRODUCT_ID:04x}/0x{BOOT_PRODUCT_ID:04x})"
-        )
-    })?;
-
-    Ok((hid, usb))
-}
-
-impl Flasher {
-    /// Opens the flasher by establishing both HID and bulk USB connections to the device.
-    fn open() -> Result<Self> {
-        let (hid, usb) = open_device()?;
-        Ok(Self { hid, usb })
-    }
-
-    /// Discards any pending unread HID input reports.
-    fn drain(&self) {
-        let mut buf = [0u8; PACKET_LEN];
-        while self.hid.read_timeout(&mut buf, 20).unwrap_or(0) > 0 {}
-    }
-
-    /// Sends an HID command and waits for an ACK with the given prefix.
-    fn hid_command(
-        &self,
-        packet: &[u8; PACKET_LEN],
-        ack: &[u8],
-        timeout: Duration,
-    ) -> Result<[u8; PACKET_LEN]> {
-        self.drain();
-        debug!("hid cmd 0x{:02x}: {:02x?}", packet[1], &packet[..8]);
-        self.hid.write(packet)?;
-
-        let mut buf = [0u8; PACKET_LEN];
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            let n = self.hid.read_timeout(&mut buf, 100)?;
-            if n >= ack.len() && &buf[..ack.len()] == ack {
-                return Ok(buf);
-            }
-            if n > 0 {
-                debug!(
-                    "unexpected report while waiting for 0x{:02x}: {:02x?}",
-                    packet[1],
-                    &buf[..n.min(8)]
-                );
-            }
-        }
-        bail!(
-            "timed out waiting for ACK {:02x?} (command 0x{:02x})",
-            ack,
-            packet[1]
-        );
-    }
-
-    /// Waits for the per-packet bulk write ACK (`ee 01`).
-    fn wait_bulk_ack(&self, index: usize) -> Result<()> {
-        let mut buf = [0u8; PACKET_LEN];
-        let start = Instant::now();
-        while start.elapsed() < BULK_ACK_TIMEOUT {
-            let n = self.hid.read_timeout(&mut buf, 1000)?;
-            if n >= 2 && buf[0] == 0xee && buf[1] == 0x01 {
-                return Ok(());
-            }
-            if n > 0 {
-                bail!(
-                    "packet {index}: unexpected report {:02x?} (expected ee 01)",
-                    &buf[..n.min(8)]
-                );
-            }
-        }
-        bail!("packet {index}: no ee 01 ACK within {:?}", BULK_ACK_TIMEOUT);
-    }
-}
-
-/// Builds the magic bootloader-entry command packet (ec 10 aa "ASUS" aa).
-fn rep_enter_bootloader() -> [u8; PACKET_LEN] {
-    let mut p = [0u8; PACKET_LEN];
-    p[0] = REPORT_ID;
-    p[1] = 0x10;
-    p[2..8].copy_from_slice(&[0xaa, 0x41, 0x53, 0x55, 0x53, 0xaa]); // aa "ASUS" aa
-    p
-}
-
-/// Builds the flash info probe packet (ec 8c).
-fn rep_info() -> [u8; PACKET_LEN] {
-    let mut p = [0u8; PACKET_LEN];
-    p[0] = REPORT_ID;
-    p[1] = 0x8c;
-    p
-}
-
-/// Builds the flash erase / preparation command packet (ec 20 02 01 01 <addr> <size>).
-fn rep_erase(addr: u32, size: u32) -> [u8; PACKET_LEN] {
-    let mut p = [0u8; PACKET_LEN];
-    p[0] = REPORT_ID;
-    p[1] = 0x20;
-    p[2] = 0x02; // action: erase/prepare (from capture)
-    p[3] = 0x01;
-    p[4] = 0x01;
-    p[5..9].copy_from_slice(&addr.to_le_bytes());
-    // p[9] = 0x00 separator (from capture)
-    p[10..14].copy_from_slice(&size.to_le_bytes());
-    p
-}
-
-/// Builds the bulk transfer size announcement packet (ec 7f 01 <size>).
-fn rep_announce(size: u32) -> [u8; PACKET_LEN] {
-    let mut p = [0u8; PACKET_LEN];
-    p[0] = REPORT_ID;
-    p[1] = 0x7f;
-    p[2] = 0x01; // subcommand: flash announce (0x03 is frame streaming, 0x02 is custom image upload)
-    p[3..7].copy_from_slice(&size.to_le_bytes());
-    p
-}
-
-/// Builds the device reset / reboot packet (ec 2f "DevRst").
-fn rep_devrst() -> [u8; PACKET_LEN] {
-    let mut p = [0u8; PACKET_LEN];
-    p[0] = REPORT_ID;
-    p[1] = 0x2f;
-    p[2..8].copy_from_slice(b"DevRst");
-    p
-}
-
-/// Validates the image and (unless disabled) fixes the trailing Sum32 in place.
-fn prepare_image(path: &PathBuf, no_fix_checksum: bool, allow_custom: bool) -> Result<Vec<u8>> {
-    let mut image = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    println!(
-        "Image: {}  ({} bytes = 0x{:x})",
-        path.display(),
-        image.len(),
-        image.len()
-    );
-
-    if image.len() < 8 || image.len() % 4 != 0 {
-        bail!("Image size {} is not a multiple of 4 (min 8 bytes)", image.len());
-    }
-
-    if image.len() != EXPECTED_FW_SIZE || image.len() % BULK_CHUNK_SIZE != 0 {
-        bail!(
-            "Invalid firmware size: {} bytes. Expected exactly {} bytes (4096-byte aligned)",
-            image.len(),
-            EXPECTED_FW_SIZE
-        );
-    }
-
-    let calc = calculate_sum32(&image)?;
-    let stored = u32::from_le_bytes(image[image.len() - 4..].try_into().unwrap());
-    if calc == stored {
-        println!("  Sum32 valid: 0x{calc:08x}");
-    } else if no_fix_checksum {
-        println!(
-            "  WARNING: Sum32 INVALID (calc 0x{calc:08x}, stored 0x{stored:08x}); bootloader may reject DevRst."
-        );
-    } else {
-        let last = image.len() - 4;
-        image[last..].copy_from_slice(&calc.to_le_bytes());
-        println!("  Sum32 fixed: 0x{stored:08x} -> 0x{calc:08x}");
-    }
-
-    let is_stock = calc == STOCK_FW_SUM32 || stored == STOCK_FW_SUM32;
-    let is_patched = is_streaming_patched(&image);
-
-    if is_stock {
-        println!("  Firmware validation: Official Stock Image verified (Sum32 0x{STOCK_FW_SUM32:08x})");
-    } else if is_patched {
-        println!("  Firmware validation: Streaming Patched Image verified");
-    } else if allow_custom {
-        println!("  WARNING: Unrecognized or custom firmware image allowed via --allow-custom.");
-    } else {
-        bail!(
-            "Firmware verification failed: Image is neither recognized stock (Sum32 0x{STOCK_FW_SUM32:08x}) \
-             nor a verified streaming-patched firmware.\n\
-             Flashing an invalid image may permanently brick the LCD panel.\n\
-             To bypass this safety check and flash custom firmware, re-run with --allow-custom."
-        );
-    }
-
-    Ok(image)
-}
-
-/// Sends the bootloader-entry magic and waits for the device to re-enumerate
-/// as the Update Mode device (PID 0x1c82).
-fn enter_bootloader() -> Result<()> {
-    let hid_api = HidApi::new()?;
-    let hid = hid_api.open(ASUS_VENDOR_ID, LCD_PRODUCT_ID)?;
-
-    println!("[0/5] Entering bootloader (ec 10 aa 41 53 55 53 aa)...");
-    hid.write(&rep_enter_bootloader())?;
-
-    // Wait for ACK ec 10 00 (best effort — the device may drop the link mid-ACK)
-    let mut buf = [0u8; PACKET_LEN];
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        let n = hid.read_timeout(&mut buf, 100)?;
-        if n >= 3 && buf[0] == REPORT_ID && buf[1] == 0x10 {
-            debug!("bootloader-entry ACK: {:02x?}", &buf[..n.min(8)]);
-            break;
-        }
-    }
-    drop(hid);
-
-    // Wait for re-enumeration: PID changes 0x1c83 -> 0x1c82
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > Duration::from_secs(10) {
-            bail!("device did not re-enumerate as Update Mode (0x1c82) within 10s");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        let found = rusb::devices()?
-            .iter()
-            .filter_map(|d| d.device_descriptor().ok())
-            .any(|desc| desc.vendor_id() == BOOT_VENDOR_ID && desc.product_id() == BOOT_PRODUCT_ID);
-        if found {
-            break;
-        }
-    }
-    std::thread::sleep(Duration::from_millis(300)); // let the kernel finish binding
-    println!("      panel is in Update Mode (0x{:04x})", BOOT_PRODUCT_ID);
-    Ok(())
-}
-
-/// Executes the complete firmware flashing pipeline based on CLI options.
-fn run(cli: &Cli) -> Result<()> {
-    if cli.addr < DEFAULT_FLASH_ADDR {
-        bail!(
-            "Invalid flash destination address: 0x{:08x}. Addresses below 0x{:08x} are protected bootloader regions",
-            cli.addr,
-            DEFAULT_FLASH_ADDR
-        );
-    }
-    let image = prepare_image(&cli.firmware, cli.no_fix_checksum, cli.allow_custom)?;
-
-    if image.len() % BULK_CHUNK_SIZE != 0 {
-        println!(
-            "  NOTE: image is not {}-aligned ({} % {} = {})",
-            BULK_CHUNK_SIZE,
-            image.len(),
-            BULK_CHUNK_SIZE,
-            image.len() % BULK_CHUNK_SIZE
-        );
-    }
-    let packets = image.len().div_ceil(BULK_CHUNK_SIZE);
-
-    if cli.dry_run {
-        println!(
-            "Dry run OK. Would flash to 0x{:x} in {} x {}B bulk packets.",
-            cli.addr, packets, BULK_CHUNK_SIZE
-        );
-        return Ok(());
-    }
-
-    if !cli.no_reboot {
-        enter_bootloader()?;
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    let flasher = Flasher::open()?;
-
-    // 1. Info probe
-    println!("[1/5] Info probe (ec 8c)...");
-    let ack = flasher.hid_command(&rep_info(), &[REPORT_ID, 0x0c, 0x00], Duration::from_secs(5))?;
-    println!("      flash info: {:02x?}", &ack[2..18]);
-
-    // 2. Erase / prepare
-    println!(
-        "[2/5] Erase/prepare (ec 20): addr=0x{:08x} size=0x{:x}",
-        cli.addr,
-        image.len()
-    );
-    let t0 = Instant::now();
-    flasher.hid_command(
-        &rep_erase(cli.addr, image.len() as u32),
-        &[REPORT_ID, 0x20, 0x00],
-        Duration::from_secs(10),
-    )?;
-    println!("      accepted in {:.2}s", t0.elapsed().as_secs_f32());
-
-    // 3. Announce size
-    println!("[3/5] Announce (ec 7f 01): size=0x{:x}", image.len());
-    let ack = flasher.hid_command(
-        &rep_announce(image.len() as u32),
-        &[REPORT_ID, 0x7f, 0x00],
-        Duration::from_secs(10),
-    )?;
-    let chunk = u32::from_le_bytes(ack[3..7].try_into().unwrap()) as usize;
-    println!("      device accepted, chunk size = {chunk} bytes");
-    if chunk != BULK_CHUNK_SIZE {
-        bail!("device reported unexpected chunk size {chunk} (expected {BULK_CHUNK_SIZE})");
-    }
-
-    // 4. Bulk data
-    println!("[4/5] Flashing {packets} x {chunk}B packets via bulk EP 0x02...");
-    let t0 = Instant::now();
-    for i in 0..packets {
-        let data = &image[i * chunk..(i + 1) * chunk];
-        let transferred = flasher
-            .usb
-            .write_bulk(BULK_EP_OUT, data, Duration::from_secs(10))
-            .context(format!("bulk write {i} failed"))?;
-        if transferred != chunk {
-            bail!("bulk write {i}: transferred {transferred}/{chunk} bytes");
-        }
-        flasher.wait_bulk_ack(i)?;
-        if i % 64 == 0 || i == packets - 1 {
-            let el = t0.elapsed().as_secs_f32();
-            let pct = 100.0 * (i + 1) as f32 / packets as f32;
-            let eta = el / (i + 1) as f32 * (packets - i - 1) as f32;
-            println!(
-                "      {}/{packets} ({pct:5.1}%)  {el:6.1}s elapsed  ETA {eta:5.1}s",
-                i + 1
+impl Job {
+    fn new(cli: &Cli, image: Image, stock: Option<Image>) -> Result<Self> {
+        if let Some(stock) = &stock {
+            ensure!(
+                stock.kind == Kind::Stock,
+                "--stock {}: this is not the official stock firmware 0109, but {}",
+                stock.name,
+                stock.kind.describe()
             );
         }
+        ensure!(
+            !image.kind.is_custom() || stock.is_some(),
+            "Custom firmware needs --stock FILE with the official firmware 0109 (ALDR4-S7R7-0109.bin), \
+             so that the way back is at hand. Nothing was sent"
+        );
+        ensure!(
+            !cli.recovery_test || image.kind == (Kind::Custom { recovery: true }),
+            "--recovery-test needs custom firmware with the recovery marker. Nothing was sent"
+        );
+        Ok(Self { image, stock, recovery_test: cli.recovery_test })
     }
-    println!("      done in {:.1}s", t0.elapsed().as_secs_f32());
 
-    // 5. Reboot into new firmware
-    println!("[5/5] DevRst (ec 2f)...");
-    flasher.hid_command(&rep_devrst(), &[REPORT_ID, 0x2f, 0x00], Duration::from_secs(5))?;
-    println!("\nDONE. Panel is rebooting into the new firmware.");
-    println!("The bootloader verified the image before accepting DevRst.");
+    /// The stock image, when the image is custom firmware with the recovery marker
+    fn way_back(&self) -> Option<&Image> {
+        self.stock.as_ref().filter(|_| self.image.kind == Kind::Custom { recovery: true })
+    }
+
+    fn plan(&self) -> String {
+        match self.way_back() {
+            Some(stock) if self.recovery_test => guided::plan(&stock.name),
+            Some(_) => guided::PLAN_ONCE.into(),
+            None => "The image is flashed once. It has NO recovery marker.".into(),
+        }
+    }
+}
+
+/// Reads and checks the images.
+fn load(cli: &Cli) -> Result<Job> {
+    let read = |path: &Path, policy| {
+        let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        image::check(&path.display().to_string(), data, policy)
+            .with_context(|| format!("{} is refused", path.display()))
+    };
+    let policy = Policy {
+        allow_custom: cli.allow_custom,
+        allow_no_recovery: cli.no_recovery_i_accept_the_risk,
+    };
+    let image = read(&cli.firmware, policy)?;
+    // Anything whole is let through here, because Job::new says clearly what it is instead of stock
+    let any = Policy { allow_custom: true, allow_no_recovery: true };
+    let stock = cli.stock.as_deref().map(|path| read(path, any)).transpose()?;
+    let job = Job::new(cli, image, stock)?;
+    if let (Some(_), Some(path)) = (job.way_back(), &cli.stock) {
+        guided::check_paths(path, std::env::current_exe().ok().as_deref())?;
+    }
+    Ok(job)
+}
+
+/// Asks the user, brings the panel into Update Mode where needed and writes the image.
+fn run(cli: &Cli, job: &Job, bus: &dyn Bus, console: &dyn Console, guard: &Guard) -> Result<()> {
+    // Before the question, so that the owner of a Glacial is not asked at all
+    flash::find_panel(bus)?;
+    confirm::confirm(console, &job.image, cli.board, &job.plan())?;
+    reach_update_mode(cli, bus)?;
+    match job.way_back() {
+        Some(stock) if job.recovery_test => guided::test_recovery(bus, console, guard, &job.image, stock),
+        Some(stock) => guided::flash_once(bus, guard, &job.image, stock),
+        None => {
+            flash::write_firmware(bus, &job.image.data, guard, WRITTEN)?;
+            // Ctrl-C had to wait for the end of the write
+            ensure!(!guard.stop_requested(), WRITTEN);
+            Ok(())
+        }
+    }
+}
+
+fn reach_update_mode(cli: &Cli, bus: &dyn Bus) -> Result<()> {
+    if cli.catch {
+        return flash::catch_update_mode(bus);
+    }
+    // Again, because the answer can take long
+    match flash::find_panel(bus)? {
+        Panel::Update => say!("The panel is already in Update Mode (0b05:1c82)."),
+        Panel::Normal if cli.no_reboot => {
+            bail!("The panel is in normal mode, not in Update Mode: run again without --no-reboot")
+        }
+        Panel::Normal => flash::enter_update_mode(bus)?,
+        Panel::Missing => bail!(
+            "No panel found (0b05:1c83, or 0b05:1c82 in Update Mode). If it appears only for moments, use --catch"
+        ),
+        Panel::Unclear => bail!("More than one panel found. Nothing is sent, because it is not clear which one is meant"),
+    }
     Ok(())
+}
+
+/// Ends the program on Ctrl-C, but not while the firmware is being written.
+fn handle_ctrl_c(guard: Arc<Guard>) -> Result<()> {
+    ctrlc::set_handler(move || {
+        let mut stderr = std::io::stderr();
+        match guard.signal() {
+            Signal::Finish => {
+                let _ = writeln!(
+                    stderr,
+                    "\nNOT STOPPING NOW: a half-written firmware does not start. The flash is finished first. Leave the power on."
+                );
+            }
+            Signal::Exit(note) => {
+                let _ = writeln!(stderr, "\n{note}");
+                std::process::exit(130);
+            }
+        }
+    })
+    .context("cannot handle Ctrl-C")
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    // SAFETY: geteuid has no conditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    true
 }
 
 /// Main entry point for the x870e-lcd-flash CLI utility.
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
-    run(&cli)
+
+    let job = load(&cli)?;
+    say!("{}", job.image.summary());
+    if cli.dry_run {
+        if job.image.kind.is_custom() {
+            say!("\n{CUSTOM_WARNING}\n\n{}\n", job.plan());
+        }
+        say!(
+            "Dry run OK. Would flash {} x {BULK_CHUNK_SIZE}B bulk packets.",
+            job.image.data.len() / BULK_CHUNK_SIZE
+        );
+        return Ok(());
+    }
+    ensure!(is_root(), NEEDS_ROOT);
+    let guard = Arc::new(Guard::new());
+    handle_ctrl_c(guard.clone())?;
+    run(&cli, &job, &UsbBus::new()?, &Terminal, &guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use confirm::tests::{image, MockConsole};
+    use device::{EXTREME_PRODUCT_ID, GLACIAL_PRODUCT_ID};
+    use flash::tests::{sequence_before, MockBus};
+
+    fn job(options: &Cli, kind: Kind) -> Job {
+        Job::new(options, image(kind), Some(image(Kind::Stock))).unwrap()
+    }
+
+    fn go(options: &[&str], kind: Kind, bus: &MockBus, console: &MockConsole) -> Result<()> {
+        let cli = cli(options);
+        run(&cli, &job(&cli, kind), bus, console, &Guard::new())
+    }
+
+    fn cli(options: &[&str]) -> Cli {
+        Cli::try_parse_from(["x870e-lcd-flash", "x.bin"].iter().chain(options)).unwrap()
+    }
+
+    fn refused(options: &[&str], bus: &MockBus, console: &MockConsole) -> String {
+        let error = format!("{:#}", go(options, Kind::Stock, bus, console).unwrap_err());
+        assert!(bus.sent().is_empty(), "{error}");
+        error
+    }
+
+    #[test]
+    fn normal_flash() {
+        let image = image(Kind::Patched);
+        let bus = MockBus::normal();
+        go(&[], Kind::Patched, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        assert!(bus.sent() == sequence_before(&image.data, true));
+
+        // In a script; and with a panel that is already in Update Mode
+        for options in [&["--board", "x870e-extreme"][..], &["--board", "x870e-extreme", "--no-reboot"]] {
+            let bus = MockBus::update();
+            go(options, Kind::Patched, &bus, &MockConsole::no_terminal()).unwrap();
+            assert!(bus.sent() == sequence_before(&image.data, false));
+        }
+    }
+
+    #[test]
+    fn ctrl_c_during_a_flash_is_reported_afterwards() {
+        let flash = |fail| {
+            let cli = cli(&["--board", "x870e-extreme"]);
+            let guard = Rc::new(Guard::new());
+            let bus = MockBus::update().with(|w| (w.interrupt, w.fail) = (Some((1, guard.clone())), fail));
+            let result = run(&cli, &job(&cli, Kind::Patched), &bus, &MockConsole::no_terminal(), &guard);
+            (bus, format!("{:#}", result.unwrap_err()))
+        };
+        let (bus, error) = flash(None);
+        assert_eq!(error, WRITTEN);
+        assert!(bus.sent() == sequence_before(&image(Kind::Patched).data, false), "the write is finished first");
+        let (_, error) = flash(Some(flash::tests::Fail::BulkError(2)));
+        assert!(error.contains("FLASHING FAILED"), "{error}");
+    }
+
+    #[test]
+    fn nothing_is_sent_without_confirmation() {
+        for bus in [MockBus::normal(), MockBus::update()] {
+            assert!(refused(&[], &bus, &MockConsole::new(&["y"])).contains("Not confirmed"));
+            assert!(refused(&[], &bus, &MockConsole::no_terminal()).contains("--board"));
+        }
+    }
+
+    #[test]
+    fn glacial_is_refused_before_the_question() {
+        for bus in [MockBus::default(), MockBus::normal(), MockBus::update()] {
+            let bus = bus.with(|w| w.others = vec![GLACIAL_PRODUCT_ID]);
+            let console = MockConsole::new(&["EXTREME"]);
+            assert!(refused(&[], &bus, &console).contains("GLACIAL"));
+            assert!(console.shown.borrow().is_empty());
+            assert!(refused(&["--board", "x870e-extreme"], &bus, &console).contains("GLACIAL"));
+        }
+    }
+
+    #[test]
+    fn missing_or_unclear_panels_are_refused() {
+        let board = ["--board", "x870e-extreme"];
+        let console = MockConsole::no_terminal();
+        assert!(refused(&board, &MockBus::default(), &console).contains("No panel"));
+        let two = MockBus::update().with(|w| w.others = vec![EXTREME_PRODUCT_ID]);
+        assert!(refused(&board, &two, &console).contains("More than one"));
+        let options = ["--board", "x870e-extreme", "--no-reboot"];
+        assert!(refused(&options, &MockBus::normal(), &console).contains("normal mode"));
+    }
+
+    #[test]
+    fn catch_flashes_a_panel_that_appears_only_briefly() {
+        let image = image(Kind::Stock);
+        let bus = MockBus::default().with(|w| w.normal = vec![(4000, 4080), (9000, 9080)]);
+        go(&["--catch"], Kind::Stock, &bus, &MockConsole::new(&["EXTREME"])).unwrap();
+        // One or more requests for Update Mode, then a normal flash
+        let expected = sequence_before(&image.data, true);
+        let sent = bus.sent();
+        let requests = sent.iter().take_while(|&packet| *packet == expected[0]).count();
+        assert!(requests >= 1);
+        assert!(sent[requests..] == expected[1..]);
+    }
+
+    #[test]
+    fn catch_asks_before_it_waits() {
+        let bus = MockBus::normal();
+        assert!(refused(&["--catch"], &bus, &MockConsole::new(&["no"])).contains("Not confirmed"));
+        assert!(refused(&["--catch"], &bus, &MockConsole::no_terminal()).contains("--board"));
+        assert!(bus.0.borrow().now.as_secs() == 0);
+        assert!(Cli::try_parse_from(["x870e-lcd-flash", "x.bin", "--catch", "--no-reboot"]).is_err());
+    }
+
+    #[test]
+    fn custom_images_need_the_stock_file() {
+        let cli = cli(&["--allow-custom"]);
+        for recovery in [true, false] {
+            let custom = || image(Kind::Custom { recovery });
+            assert!(Job::new(&cli, custom(), None).err().unwrap().to_string().contains("--stock"));
+            for wrong in [Kind::Patched, Kind::Custom { recovery: true }] {
+                let error = Job::new(&cli, custom(), Some(image(wrong))).err().unwrap();
+                assert!(error.to_string().contains("not the official stock"));
+            }
+        }
+        assert!(Job::new(&cli, image(Kind::Patched), None).is_ok());
+    }
+
+    #[test]
+    fn the_recovery_is_tested_only_on_request() {
+        let marked = Kind::Custom { recovery: true };
+        let test = ["--allow-custom", "--recovery-test"];
+        assert!(!job(&cli(&["--allow-custom"]), marked).recovery_test);
+        assert!(job(&cli(&["--allow-custom"]), marked).plan().contains("flashed once"));
+        assert!(job(&cli(&test), marked).recovery_test);
+        assert!(job(&cli(&test), marked).plan().contains("crash on purpose"));
+        for kind in [Kind::Custom { recovery: false }, Kind::Stock, Kind::Patched] {
+            let error = Job::new(&cli(&test), image(kind), Some(image(Kind::Stock))).err().unwrap();
+            assert!(error.to_string().contains("recovery marker"));
+        }
+    }
+
+    #[test]
+    fn dangerous_options_are_gone() {
+        for options in [
+            &["--addr", "0x200000"][..],
+            &["--no-fix-checksum"],
+            &["--board", "x870e-glacial"],
+            // Means nothing alone
+            &["--no-recovery-i-accept-the-risk"],
+        ] {
+            assert!(Cli::try_parse_from(["x870e-lcd-flash", "x.bin"].iter().chain(options)).is_err());
+        }
+    }
 }

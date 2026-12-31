@@ -23,6 +23,28 @@ pub struct TelemetrySnapshot {
     pub net_tx_kbps: f32,
 }
 
+impl TelemetrySnapshot {
+    /// Made-up values for demos and tests.
+    pub fn sample() -> Self {
+        Self {
+            cpu_name: "AMD Ryzen 9 9950X3D 16-Core Processor".to_string(),
+            cpu_temp_c: Some(67.5),
+            cpu_usage_pct: 42.0,
+            cpu_freq_mhz: 5240,
+            gpu_name: "RTX 4090".to_string(),
+            gpu_temp_c: Some(58.0),
+            gpu_usage_pct: Some(87.0),
+            gpu_mem_used_gb: Some(9.6),
+            gpu_mem_total_gb: Some(24.0),
+            ram_used_gb: 31.2,
+            ram_total_gb: 64.0,
+            ram_usage_pct: 48.8,
+            net_rx_kbps: 1250.0,
+            net_tx_kbps: 85.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SensorMetric {
     #[default]

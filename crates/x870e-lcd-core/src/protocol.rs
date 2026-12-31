@@ -1,7 +1,58 @@
-//! Protocol definitions and packet builders for ASUS ROG Crosshair X870E Extreme LCD panel (0b05:1c83).
+//! Protocol definitions and packet builders for ASUS ROG Crosshair X870E Motherboard LCD panels.
 
+/// ASUS USB Vendor ID
 pub const ASUS_VENDOR_ID: u16 = 0x0b05;
-pub const LCD_PRODUCT_ID: u16 = 0x1c83;
+
+/// ASUS ROG Crosshair X870E Extreme 5.0" LCD Panel PID
+pub const LCD_PRODUCT_ID_EXTREME: u16 = 0x1c83;
+
+/// ASUS ROG Crosshair X870E Glacial 5.0" LCD Panel PID (Experimental)
+pub const LCD_PRODUCT_ID_GLACIAL: u16 = 0x1d93;
+
+/// Default / primary LCD product ID for backward compatibility
+pub const LCD_PRODUCT_ID: u16 = LCD_PRODUCT_ID_EXTREME;
+
+/// All supported ASUS Motherboard LCD product IDs
+pub const SUPPORTED_PRODUCT_IDS: &[u16] = &[
+    LCD_PRODUCT_ID_EXTREME,
+    LCD_PRODUCT_ID_GLACIAL,
+];
+
+/// Supported ASUS ROG Motherboard LCD models
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LcdModel {
+    /// ASUS ROG Crosshair X870E Extreme (0b05:1c83)
+    Extreme,
+    /// ASUS ROG Crosshair X870E Glacial (0b05:1d93)
+    Glacial,
+}
+
+impl LcdModel {
+    /// Returns the USB Product ID for this model.
+    pub fn product_id(&self) -> u16 {
+        match self {
+            Self::Extreme => LCD_PRODUCT_ID_EXTREME,
+            Self::Glacial => LCD_PRODUCT_ID_GLACIAL,
+        }
+    }
+
+    /// Returns a human-readable display name for this motherboard LCD panel model.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Extreme => "ROG Crosshair X870E Extreme",
+            Self::Glacial => "ROG Crosshair X870E Glacial (Experimental)",
+        }
+    }
+
+    /// Identifies the model from a USB Product ID, if supported.
+    pub fn from_product_id(pid: u16) -> Option<Self> {
+        match pid {
+            LCD_PRODUCT_ID_EXTREME => Some(Self::Extreme),
+            LCD_PRODUCT_ID_GLACIAL => Some(Self::Glacial),
+            _ => None,
+        }
+    }
+}
 
 pub const REPORT_ID: u8 = 0xec;
 pub const PACKET_LEN: usize = 65; // Report ID + 64 bytes
@@ -9,7 +60,13 @@ pub const PACKET_LEN: usize = 65; // Report ID + 64 bytes
 pub const PANEL_WIDTH: u32 = 720;
 pub const PANEL_HEIGHT: u32 = 1280;
 
+/// Number of custom image slots of the panel. The firmware refuses to select a higher slot
+/// (UsbCmd_SelectFile) and keeps the one selected before, which an upload would overwrite.
+pub const CUSTOM_SLOT_COUNT: u8 = 32;
+
 pub const BULK_EP_OUT: u8 = 0x02;
+/// Only the custom firmware sends data here.
+pub const BULK_EP_IN: u8 = 0x82;
 pub const BULK_CHUNK_SIZE: usize = 4096;
 
 /// Hardware Monitor Layout Type
@@ -27,7 +84,7 @@ pub enum HwLayout {
 }
 
 impl HwLayout {
-    /// Returns the number of telemetry slots displayed for this layout mode.
+    /// Returns the number of sensor slots supported by this hardware layout.
     pub fn slot_count(&self) -> usize {
         match self {
             HwLayout::Single => 1,
@@ -45,7 +102,7 @@ pub enum DisplayMode {
     Off,
     /// Factory built-in default wallpaper (Presets 0..=5)
     DefaultWallpaper(u8),
-    /// Custom static image from SPI flash memory (Slots 0..=N)
+    /// Custom static image from SPI flash memory (Slots 0..=31)
     CustomSlot(u8),
     /// Backward-compatible alias for CustomSlot
     StaticImage(u8),
@@ -112,24 +169,7 @@ pub fn packet_set_mode(mode: DisplayMode) -> [u8; PACKET_LEN] {
     pkt
 }
 
-/// Packet for setting backlight brightness (0..=100%) and standby wallpaper state (Cmd 0x5c)
-///
-/// `standby_wallpaper`: If true (0x14), keeps Default Wallpaper visible on standby power
-/// when system enters sleep, hibernate, or soft-off states. If false (0x00), turns off display.
-pub fn packet_set_brightness(level: u8, standby_wallpaper: bool) -> [u8; PACKET_LEN] {
-    let mut pkt = new_packet();
-    let val = level.min(100);
-    pkt[1] = 0x5c;
-    pkt[2] = 0x01;
-    pkt[5] = val;
-    pkt[9] = val;
-    pkt[10] = 0x14; // Backlight enable flag
-    pkt[15] = val;
-    pkt[16] = if standby_wallpaper { 0x14 } else { 0x00 };
-    pkt
-}
-
-/// Sync / state query packet (Cmd 0xdc)
+/// Query of the display settings (Cmd 0xdc). ASUS's software sends it before other commands, too.
 pub fn packet_sync() -> [u8; PACKET_LEN] {
     let mut pkt = new_packet();
     pkt[1] = 0xdc;
@@ -139,7 +179,8 @@ pub fn packet_sync() -> [u8; PACKET_LEN] {
 /// Configure hardware monitor layout and theme (Cmd 0x52)
 ///
 /// layout: Single (0), Dual (1), Triple (2), Multi (4)
-/// theme: 1, 2, 3 (visual background styles)
+/// theme: 0 to 3 are background videos; 3 also has a page layout of its own. 4 shows the
+/// video of the BIOS Flashback and warning screens.
 pub fn packet_hw_layout(layout: HwLayout, theme: u8) -> [u8; PACKET_LEN] {
     let mut pkt = new_packet();
     pkt[1] = 0x52;
@@ -193,7 +234,7 @@ pub mod upload {
         (p1, p2)
     }
 
-    /// Step 1: Upload preparation command (Cmd 0x71 0x01 0x01)
+    /// Step 1: Prepares the LCD controller for flash write sequence.
     pub fn step1_prep() -> [u8; PACKET_LEN] {
         let mut pkt = new_packet();
         pkt[1] = 0x71;
@@ -202,7 +243,7 @@ pub mod upload {
         pkt
     }
 
-    /// Step 2: Upload synchronization command (Cmd 0xf1)
+    /// Step 2: Synchronization command before writing image data.
     pub fn step2_sync() -> [u8; PACKET_LEN] {
         let mut pkt = new_packet();
         pkt[1] = 0xf1;
@@ -219,7 +260,7 @@ pub mod upload {
         pkt
     }
 
-    /// Step 4: Bulk transfer start handshake (Cmd 0x73 0x01)
+    /// Step 4: Initiates the transfer sequence for the payload.
     pub fn step4_start() -> [u8; PACKET_LEN] {
         let mut pkt = new_packet();
         pkt[1] = 0x73;
@@ -227,7 +268,7 @@ pub mod upload {
         pkt
     }
 
-    /// Step 5: Announces the upcoming payload size in little-endian format (Cmd 0x7f 0x02 [size_le32])
+    /// Step 5: Sends the payload size announcement header to the LCD controller.
     pub fn step5_size_header(jpeg_size: u32) -> [u8; PACKET_LEN] {
         let mut pkt = new_packet();
         pkt[1] = 0x7f;
@@ -237,7 +278,7 @@ pub mod upload {
         pkt
     }
 
-    /// Step 6: Finalize flash write after all bulk chunks have transferred (Cmd 0x73 0xff)
+    /// Step 6: Finalizes the flash write transaction.
     pub fn step6_finalize() -> [u8; PACKET_LEN] {
         let mut pkt = new_packet();
         pkt[1] = 0x73;
@@ -252,5 +293,26 @@ pub mod upload {
         pkt[2] = 0x01;
         pkt[3] = 0x00;
         pkt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests USB product ID mapping and display name formatting for supported LCD models.
+    #[test]
+    fn test_lcd_model_pids_and_names() {
+        assert_eq!(LcdModel::from_product_id(0x1c83), Some(LcdModel::Extreme));
+        assert_eq!(LcdModel::from_product_id(0x1d93), Some(LcdModel::Glacial));
+        assert_eq!(LcdModel::from_product_id(0x1234), None);
+
+        let extreme = LcdModel::Extreme;
+        assert_eq!(extreme.product_id(), 0x1c83);
+        assert_eq!(extreme.display_name(), "ROG Crosshair X870E Extreme");
+
+        let glacial = LcdModel::Glacial;
+        assert_eq!(glacial.product_id(), 0x1d93);
+        assert_eq!(glacial.display_name(), "ROG Crosshair X870E Glacial (Experimental)");
     }
 }

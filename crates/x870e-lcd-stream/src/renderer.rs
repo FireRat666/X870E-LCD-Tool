@@ -1,7 +1,48 @@
 //! 720x1280 BGRA8888 software canvas renderer for dashboard, patterns, and media frames.
 
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
-use crate::font::{draw_text_bgra, FONT_WIDTH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use x870e_lcd_assets::roles::{DASHBOARD_BACKGROUND, LABEL_LARGE};
+use x870e_lcd_assets::Skin;
+
+use crate::font::{draw_text_bgra, set_pack_font, text_width};
+
+/// Assets of the selected pack, and when they were selected.
+static SKIN: Mutex<Option<(Arc<Skin>, Instant)>> = Mutex::new(None);
+
+/// Selects the pack of the dashboard, `None` for the built-in look.
+pub fn set_skin(skin: Option<Skin>) {
+    let own_font = skin.as_ref().filter(|s| s.is_from_pack(LABEL_LARGE.name));
+    set_pack_font(own_font.and_then(|s| s.font(&LABEL_LARGE)).cloned());
+    let skin = skin.map(|skin| (Arc::new(skin), Instant::now()));
+    *SKIN.lock().unwrap_or_else(PoisonError::into_inner) = skin;
+}
+
+/// Draws the pack's background. Returns false if there is none.
+fn draw_background(buffer: &mut [u8]) -> bool {
+    let skin = SKIN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let Some((skin, since)) = skin else { return false };
+    let frame = skin
+        .animation(DASHBOARD_BACKGROUND)
+        .and_then(|a| a.frame(a.index_at(since.elapsed())).ok())
+        .map(DynamicImage::ImageRgb8)
+        .or_else(|| skin.image(DASHBOARD_BACKGROUND).cloned().map(DynamicImage::ImageRgba8));
+    match frame {
+        Some(frame) => {
+            image_to_bgra(&frame, buffer, true);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The panel shows black behind transparent pixels.
+pub fn over_black([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let part = |c: u8| (u32::from(c) * u32::from(a) / 255) as u8;
+    [part(b), part(g), part(r), 0xff]
+}
 
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1280;
@@ -171,7 +212,7 @@ impl DashboardSection {
             Self::Clock => "🕒 Clock & Date",
             Self::Cpu => "💻 CPU (Usage, Temp, Freq)",
             Self::Gpu => "🎮 GPU (Usage, Temp, VRAM)",
-            Self::Ram => "🧠 RAM (Memory Usage)",
+            Self::Ram => "💾 RAM (Memory Usage)",
             Self::Network => "🌐 Network (Up/Down Bandwidth)",
         }
     }
@@ -183,6 +224,7 @@ pub struct DashboardData {
     pub title: String,
     pub theme: ThemeColor,
     pub fps: f32,
+    /// 0: no wait after each frame
     pub pacing_ms: u64,
     pub show_header: bool,
     pub show_footer: bool,
@@ -265,10 +307,7 @@ pub fn draw_text_right_aligned_bgra(
     color: [u8; 4],
     scale: usize,
 ) {
-    // Each character advances by (FONT_WIDTH + 1) * scale
-    let char_step = (FONT_WIDTH + 1) * scale;
-    let text_w = text.chars().count() * char_step;
-    let start_x = right_x.saturating_sub(text_w);
+    let start_x = right_x.saturating_sub(text_width(text, scale));
     draw_text_bgra(buffer, stride_width, stride_height, start_x, y, text, color, scale);
 }
 
@@ -340,7 +379,9 @@ pub fn render_dashboard(data: &DashboardData, buffer: &mut [u8]) {
     let gray = [0x99, 0x99, 0x99, 0xff];
 
     // Background fill
-    fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, bg);
+    if !draw_background(buffer) {
+        fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, bg);
+    }
 
     let card_x = 36;
     let card_w = WIDTH - 72; // 648px wide
@@ -523,7 +564,9 @@ pub fn render_dashboard(data: &DashboardData, buffer: &mut [u8]) {
 
         draw_text_bgra(buffer, WIDTH, HEIGHT, card_x + 24, current_y + 18, "HARDWARE STREAM ACTIVE", accent, 2);
 
-        let status_str = if data.fps > 0.0 {
+        let status_str = if data.pacing_ms == 0 {
+            format!("{:.1} FPS", data.fps)
+        } else if data.fps > 0.0 {
             format!("{:.1} FPS (Pacing: {}ms)", data.fps, data.pacing_ms)
         } else {
             format!("Pacing: {}ms", data.pacing_ms)
@@ -565,11 +608,15 @@ pub fn render_pattern(pattern_name: &str, frame_count: u32, buffer: &mut [u8]) {
             ];
             let col_w = WIDTH / 7;
             for i in 0..7 {
-                fill_rect_bgra(buffer, i * col_w, 0, col_w, HEIGHT - 180, colors[i]);
+                // The last one goes to the edge: 720 is no multiple of 7.
+                let width = if i == 6 { WIDTH - 6 * col_w } else { col_w };
+                fill_rect_bgra(buffer, i * col_w, 0, width, HEIGHT - 180, colors[i]);
             }
             fill_rect_bgra(buffer, 0, HEIGHT - 180, WIDTH, 180, [0x20, 0x20, 0x20, 0xff]);
-            let label = format!("SMPTE COLOR TEST | FRAME {}", frame_count);
-            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 100, &label, [0xff, 0xff, 0xff, 0xff], 3);
+            // Two lines: on one the number would be outside of the picture, and each frame the same.
+            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 140, "SMPTE COLOR TEST", [0xff, 0xff, 0xff, 0xff], 3);
+            let label = format!("FRAME {}", frame_count);
+            draw_text_bgra(buffer, WIDTH, HEIGHT, 60, HEIGHT - 80, &label, [0xff, 0xff, 0xff, 0xff], 3);
         }
         "gradient" => {
             for y in 0..HEIGHT {
@@ -604,14 +651,13 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
     fill_rect_bgra(buffer, 0, 0, WIDTH, HEIGHT, [0x00, 0x00, 0x00, 0xff]);
 
     let resized = if crop_fill {
-        // Crop & Fill: scale to cover entire 720x1280
-        let scale = ((WIDTH as f32) / orig_w as f32).max((HEIGHT as f32) / orig_h as f32);
-        let nw = ((orig_w as f32) * scale).round() as u32;
-        let nh = ((orig_h as f32) * scale).round() as u32;
-        let scaled = img.resize_exact(nw, nh, FilterType::Triangle);
-        let x = (nw.saturating_sub(WIDTH as u32)) / 2;
-        let y = (nh.saturating_sub(HEIGHT as u32)) / 2;
-        scaled.crop_imm(x, y, WIDTH as u32, HEIGHT as u32)
+        // Crop & Fill: cut out the largest part with the shape of the panel, then scale only
+        // that. The other way round a long thin picture would become gigabytes.
+        let (w, h) = (WIDTH as f64, HEIGHT as f64);
+        let part_w = (f64::from(orig_h) * w / h).round().clamp(1.0, f64::from(orig_w)) as u32;
+        let part_h = (f64::from(orig_w) * h / w).round().clamp(1.0, f64::from(orig_h)) as u32;
+        let part = img.crop_imm((orig_w - part_w) / 2, (orig_h - part_h) / 2, part_w, part_h);
+        part.resize_exact(WIDTH as u32, HEIGHT as u32, FilterType::Triangle)
     } else {
         // Fit & Letterbox: preserve aspect ratio
         img.resize(WIDTH as u32, HEIGHT as u32, FilterType::Triangle)
@@ -629,10 +675,7 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
             let dst_y = offset_y + y;
             if dst_x < WIDTH && dst_y < HEIGHT {
                 let off = (dst_y * WIDTH + dst_x) * 4;
-                buffer[off] = px[2];     // B
-                buffer[off + 1] = px[1]; // G
-                buffer[off + 2] = px[0]; // R
-                buffer[off + 3] = px[3]; // A
+                buffer[off..off + 4].copy_from_slice(&over_black(px.0));
             }
         }
     }
@@ -641,6 +684,66 @@ pub fn image_to_bgra(img: &DynamicImage, buffer: &mut [u8], crop_fill: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One test for all of it, because the selected pack is shared by all threads.
+    #[test]
+    fn dashboard_uses_the_assets_of_the_pack() {
+        let _font = crate::font::test_guard();
+        let mut plain = vec![0u8; BUFFER_SIZE];
+        let mut data = DashboardData::default();
+        data.slot1 = DashboardSection::None;
+        set_skin(None);
+        render_dashboard(&data, &mut plain);
+
+        let dir = std::env::temp_dir().join(format!("x870e-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(72, 128, image::Rgb([1, 2, 3])).save(dir.join("bg.png")).unwrap();
+        let manifest = r#"{"format": "x870e-lcd-assets", "version": 1, "name": "t",
+            "images": {"dashboard": "bg.png"}}"#;
+        std::fs::write(dir.join("pack.json"), manifest).unwrap();
+        let pack = x870e_lcd_assets::AssetPack::open(&dir).unwrap();
+        set_skin(Some(Skin::from_pack(&pack)));
+        let mut skinned = vec![0u8; BUFFER_SIZE];
+        render_dashboard(&data, &mut skinned);
+        // beside the cards
+        let at = (640 * WIDTH + 5) * 4;
+        assert_eq!(skinned[at..at + 4], [3, 2, 1, 255]);
+
+        // the text of a pack font is as high as the built-in one
+        let role = Skin::built_in();
+        set_pack_font(role.font(&LABEL_LARGE).cloned());
+        let mut text = vec![0u8; WIDTH * 60 * 4];
+        draw_text_bgra(&mut text, WIDTH, 60, 10, 10, "E\u{b0}", [255; 4], 4);
+        let rows: Vec<usize> = (0..60).filter(|y| text[y * WIDTH * 4..(y + 1) * WIDTH * 4].contains(&255)).collect();
+        assert!(rows[0].abs_diff(10) <= 2 && rows[rows.len() - 1].abs_diff(37) <= 1, "{rows:?}");
+        assert!((20..72).contains(&text_width("E\u{b0}", 4)));
+
+        set_skin(None);
+        let mut again = vec![0u8; BUFFER_SIZE];
+        render_dashboard(&data, &mut again);
+        assert!(plain == again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_is_cropped_before_it_is_enlarged() {
+        let mut buffer = vec![0u8; BUFFER_SIZE];
+        // Enlarged as a whole these would need 40 and 13 GB.
+        for (w, h) in [(8192, 1), (1, 8192)] {
+            image_to_bgra(&DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([1, 2, 3]))), &mut buffer, true);
+            assert!(buffer.chunks(4).all(|p| p == [3, 2, 1, 255]));
+        }
+        // The middle is shown, up to its edges.
+        let wide = image::RgbImage::from_fn(300, 160, |x, _| image::Rgb([if (105..195).contains(&x) { 9 } else { 200 }; 3]));
+        image_to_bgra(&DynamicImage::ImageRgb8(wide), &mut buffer, true);
+        assert!(buffer.chunks(4).all(|p| p == [9, 9, 9, 255]));
+    }
+
+    #[test]
+    fn transparent_pixels_are_black() {
+        assert_eq!(over_black([200, 100, 50, 0]), [0, 0, 0, 255]);
+        assert_eq!(over_black([200, 100, 50, 255]), [50, 100, 200, 255]);
+    }
 
     #[test]
     fn test_theme_color_presets() {

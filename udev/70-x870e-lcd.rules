@@ -1,0 +1,19 @@
+# ASUS ROG Crosshair X870E Motherboard LCD Panels (Extreme: 0b05:1c83, Glacial: 0b05:1d93)
+# Gives the user who is logged in at this computer access to the raw USB and hidraw devices,
+# without root/sudo, for pictures, animations, streaming and the settings. Nobody else gets it.
+# The name of this file must sort before 73-seat-late.rules, which applies the uaccess tag.
+
+# USB Device (for Bulk endpoint image transfer)
+# ROG Crosshair X870E Extreme
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1c83", TAG+="uaccess"
+# ROG Crosshair X870E Glacial (Experimental)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1d93", TAG+="uaccess"
+
+# HID Device (for command/control channel)
+# ROG Crosshair X870E Extreme
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1c83", TAG+="uaccess"
+# ROG Crosshair X870E Glacial (Experimental)
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1d93", TAG+="uaccess"
+
+# Left out on purpose: the Update Mode (bootloader, 0b05:1c82). Whoever can open it can replace
+# the firmware, so x870e-lcd-flash needs sudo.

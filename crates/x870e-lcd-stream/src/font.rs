@@ -1,5 +1,66 @@
 //! Embedded 8x8 bitmap font for crisp, dependency-free text rendering on 720x1280 frames.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use x870e_lcd_assets::BitmapFont;
+
+/// Font of the selected asset pack. Without one the built-in 8x8 font is used.
+static PACK_FONT: Mutex<Option<PackFont>> = Mutex::new(None);
+
+struct PackFont {
+    font: BitmapFont,
+    cap_height: u32,
+    /// The font at the sizes that were used, by scale. `None`: it would be too large.
+    sizes: HashMap<usize, Option<BitmapFont>>,
+}
+
+/// Limits of a scaled font. A pack can have huge characters next to a tiny E.
+const MAX_SIDE: u64 = 2048;
+const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+
+fn pack_font() -> MutexGuard<'static, Option<PackFont>> {
+    PACK_FONT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For tests that change the font, or need the same one for several pictures: all threads share it.
+#[cfg(test)]
+pub fn test_guard() -> MutexGuard<'static, ()> {
+    static FONT_IN_USE: Mutex<()> = Mutex::new(());
+    FONT_IN_USE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Selects the font of the dashboard, `None` for the built-in one.
+pub fn set_pack_font(font: Option<BitmapFont>) {
+    *pack_font() = font.and_then(|font| {
+        let cap_height = font.glyphs.get(&u32::from('E'))?.height.max(1);
+        Some(PackFont { font, cap_height, sizes: HashMap::new() })
+    });
+}
+
+impl PackFont {
+    /// The font with capitals as high as those of the built-in font, 7 pixels. `None`: use that.
+    fn at_scale(&mut self, scale: usize) -> Option<&BitmapFont> {
+        let (font, cap_height) = (&self.font, self.cap_height);
+        let make = || {
+            let (side, pixels) = font.scaled_size(7 * scale as u32, cap_height);
+            (side <= MAX_SIDE && pixels <= MAX_PIXELS).then(|| font.scaled(7 * scale as u32, cap_height))
+        };
+        self.sizes.entry(scale).or_insert_with(make).as_ref()
+    }
+}
+
+/// Width of a text in pixels.
+pub fn text_width(text: &str, scale: usize) -> usize {
+    match pack_font().as_mut().and_then(|font| font.at_scale(scale)) {
+        Some(font) => {
+            let codes: Vec<u32> = text.chars().map(u32::from).collect();
+            font.text_width(&codes).max(0) as usize
+        }
+        None => text.chars().count() * (FONT_WIDTH + 1) * scale,
+    }
+}
+
 pub const FONT_WIDTH: usize = 8;
 #[allow(dead_code)]
 pub const FONT_HEIGHT: usize = 8;
@@ -26,6 +87,30 @@ pub fn draw_text_bgra(
     color: [u8; 4], // [B, G, R, A]
     scale: usize,
 ) {
+    if let Some(font) = pack_font().as_mut().and_then(|font| font.at_scale(scale)) {
+        let codes: Vec<u32> = text.chars().filter(|&c| c != '\n').map(u32::from).collect();
+        let baseline = (y + 7 * scale) as i32;
+        font.layout(&codes, |pen, glyph| {
+            let (left, top) = (x as i32 + pen + glyph.left, baseline - glyph.top);
+            for (i, &alpha) in glyph.coverage.iter().enumerate() {
+                let i = i as u32;
+                let (px, py) = (left + (i % glyph.width) as i32, top + (i / glyph.width) as i32);
+                let inside = px >= 0 && py >= 0 && (px as usize) < stride_width && (py as usize) < stride_height;
+                if !inside || alpha == 0 {
+                    continue;
+                }
+                let offset = (py as usize * stride_width + px as usize) * 4;
+                if let Some(pixel) = buffer.get_mut(offset..offset + 4) {
+                    for (under, over) in pixel.iter_mut().zip(color).take(3) {
+                        let sum = u32::from(over) * u32::from(alpha) + u32::from(*under) * u32::from(255 - alpha);
+                        *under = (sum / 255) as u8;
+                    }
+                    pixel[3] = 0xff;
+                }
+            }
+        });
+        return;
+    }
     let mut cursor_x = x;
     for c in text.chars() {
         if c == '\n' {
@@ -160,3 +245,21 @@ static BASIC_FONT: [[u8; 8]; 95] = [
     [0x30, 0x18, 0x18, 0x0c, 0x18, 0x18, 0x30, 0x00], // '}'
     [0x00, 0x36, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00], // '~'
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x870e_lcd_assets::Glyph;
+
+    #[test]
+    fn a_font_that_gets_too_large_is_not_scaled() {
+        let glyph = |side: u32| Glyph { width: side, height: side, coverage: vec![255; (side * side) as usize], ..Glyph::default() };
+        let mut font = BitmapFont::default();
+        font.glyphs.insert(u32::from('E'), glyph(2));
+        font.glyphs.insert(u32::from('W'), glyph(1000));
+        let mut pack = PackFont { font, cap_height: 2, sizes: HashMap::new() };
+        assert!(pack.at_scale(4).is_none());
+        pack.font.glyphs.insert(u32::from('W'), glyph(3));
+        assert!(pack.at_scale(2).is_some_and(|font| font.glyphs[&u32::from('W')].width == 21));
+    }
+}

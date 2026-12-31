@@ -43,7 +43,10 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag_name }}
         run: |
-          mkdir -p release_package
+          # The README links to the guide and says how to install the udev rule
+          mkdir -p release_package/docs release_package/udev
+          cp docs/asset-packs.md release_package/docs/
+          cp udev/70-x870e-lcd.rules release_package/udev/
           cp target/release/x870e-lcd-stream release_package/
           cp target/release/x870e-lcd-patcher release_package/
           cp target/release/x870e-lcd-flash release_package/
